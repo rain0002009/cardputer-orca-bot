@@ -1,3 +1,7 @@
+---
+status: superseded by ADR-0004
+---
+
 # Camera QR Pairing via rpicam-vid and Pure-Go Decoding
 
 Typing long `orca://pair?code=...` strings on the CardputerZero mini-keyboard is error-prone, while the handheld includes an IMX219 CSI camera. We add an in-app live camera QR scanner that streams YUV420 frames from the pre-installed `rpicam-vid` CLI, decodes QR codes in pure Go, validates and pre-checks `Runtime Pairing Code` payloads before filling the Pairing view, and continues invoking `Orca CLI` (`orca environment add`) for the actual remote host pairing.
