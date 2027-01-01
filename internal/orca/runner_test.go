@@ -140,9 +140,9 @@ func TestExecRunnerDisabledInheritsHostEnv(t *testing.T) {
 	t.Setenv("NO_PROXY", "corp.internal")
 	t.Setenv("ORCA_TEST_SENTINEL", "keep-value")
 
-	// Zero-value ExecRunner{} must work safely without panicking and inherit host env.
+	// Zero-value &ExecRunner{} must work safely without panicking and inherit host env.
 	var zeroRunner ExecRunner
-	snapZero := runHelperProcess(t, zeroRunner)
+	snapZero := runHelperProcess(t, &zeroRunner)
 	if snapZero.Values["HTTP_PROXY"] != "http://host-proxy.local:3128" {
 		t.Fatalf("zero ExecRunner HTTP_PROXY = %q, want host value", snapZero.Values["HTTP_PROXY"])
 	}
@@ -263,21 +263,30 @@ func TestExecRunnerInvalidEnabledProxyFailsBeforeSpawnWithMaskedError(t *testing
 }
 
 func TestExecRunnerProxyConcurrency(t *testing.T) {
-	runner := NewExecRunner()
+	// Zero-value &ExecRunner{} must be completely race-free under concurrent SetProxy, ProxyConfig, and Run.
+	var zeroRunner ExecRunner
+	ctx := context.Background()
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
-		wg.Add(2)
+		wg.Add(3)
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
-				runner.SetProxy(true, "127.0.0.1:7890")
-				runner.SetProxy(false, "")
+				zeroRunner.SetProxy(true, "socks5://invalid:secret@127.0.0.1:1080")
+				zeroRunner.SetProxy(false, "")
 			}
 		}()
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 100; j++ {
-				_, _ = runner.ProxyConfig()
+				_, _ = zeroRunner.ProxyConfig()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 20; j++ {
+				// Invalid proxy fails before spawn; disabled proxy attempts nonexistent path quickly.
+				_, _, _, _ = zeroRunner.Run(ctx, "/nonexistent-orca-concurrency-check")
 			}
 		}()
 	}

@@ -1723,3 +1723,88 @@ func TestInstallFromSettings7SFocusesHTTPProxy(t *testing.T) {
 		t.Fatalf("focused proxy row %d outside visible window [%d, %d)", app.settingsIdx, app.settingsScroll, app.settingsScroll+settingsVisibleRows)
 	}
 }
+
+func TestExitingSettingsClearsStaleValidationError(t *testing.T) {
+	ctx := context.Background()
+	font := render.NewBuiltinFont()
+
+	t.Run("ESC from Settings back to ViewInstall clears rejected proxy error", func(t *testing.T) {
+		svc := &fakeService{
+			envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}},
+		}
+		prov := &fakeProvisioner{
+			resolveFn: func(ctx context.Context, configuredBin string, explicitOverride bool) (orca.Resolution, error) {
+				return orca.Resolution{
+					Source:         orca.SourceNone,
+					CanAutoInstall: true,
+				}, nil
+			},
+		}
+
+		app := NewApp(svc, config.Default(), "", font)
+		app.SetProvisioner(prov, false, nil)
+		app.StartInitialLoad(ctx)
+		waitAsyncKind(t, app, "resolve_missing")
+		if app.View() != ViewInstall {
+			t.Fatalf("view = %v, want ViewInstall", app.View())
+		}
+
+		// Open Settings from ViewInstall and trigger a rejected proxy edit.
+		app.HandleEvent(ctx, runeEvent('7'))
+		moveToSettingKey(t, ctx, app, "http_proxy")
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		app.settingsInput.SetValue("socks5://127.0.0.1:1080")
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		if !app.statusError || app.statusText == "" {
+			t.Fatalf("expected statusError after invalid proxy edit, got err=%v text=%q", app.statusError, app.statusText)
+		}
+
+		// Press ESC to return to ViewInstall -> stale Settings error must be cleared.
+		app.HandleEvent(ctx, keyEvent(input.KeyEscape))
+		if app.View() != ViewInstall {
+			t.Fatalf("view after ESC = %v, want ViewInstall", app.View())
+		}
+		if app.statusError || app.statusText != "" {
+			t.Fatalf("stale Settings error leaked to ViewInstall: err=%v text=%q", app.statusError, app.statusText)
+		}
+	})
+
+	t.Run("ESC and toggleSettings from Settings back to ViewHome clear rejected proxy error", func(t *testing.T) {
+		svc := orca.NewDemoClient(0)
+		app := NewApp(svc, config.Default(), "", font)
+		if err := app.LoadInitialSync(ctx); err != nil {
+			t.Fatalf("LoadInitialSync: %v", err)
+		}
+		if app.View() != ViewHome {
+			t.Fatalf("view = %v, want ViewHome", app.View())
+		}
+
+		// 1. Trigger rejected proxy edit and close via ESC.
+		app.HandleEvent(ctx, runeEvent('7'))
+		moveToSettingKey(t, ctx, app, "http_proxy")
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		app.settingsInput.SetValue("ftp://127.0.0.1:21")
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		if !app.statusError {
+			t.Fatalf("expected statusError after invalid proxy edit, got %q", app.statusText)
+		}
+		app.HandleEvent(ctx, keyEvent(input.KeyEscape))
+		if app.View() != ViewHome || app.statusError || app.statusText != "" {
+			t.Fatalf("after ESC to ViewHome: view=%v err=%v text=%q", app.View(), app.statusError, app.statusText)
+		}
+
+		// 2. Trigger rejected proxy edit and close via toggleSettings (same tab).
+		app.HandleEvent(ctx, runeEvent('7'))
+		moveToSettingKey(t, ctx, app, "http_proxy")
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		app.settingsInput.SetValue("ftp://127.0.0.1:21")
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		if !app.statusError {
+			t.Fatalf("expected statusError after invalid proxy edit, got %q", app.statusText)
+		}
+		app.toggleSettings(0)
+		if app.View() != ViewHome || app.statusError || app.statusText != "" {
+			t.Fatalf("after toggleSettings(0) to ViewHome: view=%v err=%v text=%q", app.View(), app.statusError, app.statusText)
+		}
+	})
+}

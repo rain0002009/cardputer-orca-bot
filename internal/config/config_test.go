@@ -268,7 +268,10 @@ func TestMaskProxyURL(t *testing.T) {
 		{name: "unsupported scheme with credentials", in: "socks5://alice:secret@127.0.0.1:1080", want: "socks5://alice:***@127.0.0.1:1080"},
 		{name: "unparseable bad port with credentials", in: "http://alice:secret@127.0.0.1:badport", want: "http://alice:***@127.0.0.1:badport"},
 		{name: "unparseable space with credentials", in: "http://alice:secret@bad host:7890", want: "http://alice:***@bad host:7890"},
-		{name: "unparseable slash in password", in: "http://alice:sec/ret@127.0.0.1:7890", want: "http://alice:***@127.0.0.1:7890"},
+		{name: "non-userinfo at-sign in query preserved", in: "http://proxy:8080/p?e=a@b", want: "http://proxy:8080/p?e=a@b"},
+		{name: "non-userinfo at-sign in path preserved", in: "http://proxy:8080/user@host", want: "http://proxy:8080/user@host"},
+		{name: "non-userinfo at-sign in fragment preserved", in: "http://proxy:8080#a@b", want: "http://proxy:8080#a@b"},
+		{name: "userinfo masked while query at-sign preserved", in: "http://alice:secret@proxy:8080/p?e=a@b", want: "http://alice:***@proxy:8080/p?e=a@b"},
 	}
 
 	for _, tc := range cases {

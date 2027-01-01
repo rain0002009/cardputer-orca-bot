@@ -20,14 +20,15 @@ import (
 const appVersion = "0.1.0"
 
 type startupFlagOptions struct {
-	OrcaBin     string
-	Env         string
-	Font        string
-	Scale       int
-	FBDevice    string
-	InputMode   string
-	InputDevice string
-	HTTPProxy   string
+	OrcaBin      string
+	Env          string
+	Font         string
+	Scale        int
+	FBDevice     string
+	InputMode    string
+	InputDevice  string
+	HTTPProxy    string
+	HTTPProxySet bool
 }
 
 func applyStartupFlags(cfg *config.Config, opts startupFlagOptions) error {
@@ -52,9 +53,9 @@ func applyStartupFlags(cfg *config.Config, opts startupFlagOptions) error {
 	if opts.InputDevice != "" {
 		cfg.InputDevice = opts.InputDevice
 	}
-	if opts.HTTPProxy != "" {
+	if opts.HTTPProxySet || opts.HTTPProxy != "" {
 		if strings.TrimSpace(opts.HTTPProxy) == "" {
-			return fmt.Errorf("invalid --http-proxy: address must not be empty")
+			return fmt.Errorf("--http-proxy cannot be empty")
 		}
 		normalized, err := config.NormalizeHTTPProxy(opts.HTTPProxy)
 		if err != nil {
@@ -65,6 +66,17 @@ func applyStartupFlags(cfg *config.Config, opts startupFlagOptions) error {
 	}
 	cfg.Normalize()
 	return nil
+}
+
+func newLiveServices(cfg config.Config) (*orca.Client, *orca.DefaultProvisioner, *orca.ExecRunner) {
+	runner := orca.NewExecRunner()
+	runner.SetProxy(cfg.HTTPProxyEnabled, cfg.HTTPProxy)
+	cli := orca.NewUnboundClient(runner)
+	// Keep DefaultProvisioner on its own unproxied ExecRunner: Resolve only runs
+	// local binary verification (--version/--help) and must not fail when config.json
+	// contains a hand-edited invalid http_proxy.
+	prov := orca.NewDefaultProvisioner()
+	return cli, prov, runner
 }
 
 func main() {
@@ -83,6 +95,13 @@ func main() {
 		showVersion   = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
+
+	httpProxySet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "http-proxy" {
+			httpProxySet = true
+		}
+	})
 
 	if *showVersion {
 		fmt.Printf("cardputer-orca-bot %s\n", appVersion)
@@ -121,14 +140,15 @@ func main() {
 	}
 
 	if err := applyStartupFlags(&cfg, startupFlagOptions{
-		OrcaBin:     *orcaBinFlag,
-		Env:         *envFlag,
-		Font:        *fontFlag,
-		Scale:       *scaleFlag,
-		FBDevice:    *fbDevFlag,
-		InputMode:   *inputFlag,
-		InputDevice: *inputDev,
-		HTTPProxy:   *httpProxyFlag,
+		OrcaBin:      *orcaBinFlag,
+		Env:          *envFlag,
+		Font:         *fontFlag,
+		Scale:        *scaleFlag,
+		FBDevice:     *fbDevFlag,
+		InputMode:    *inputFlag,
+		InputDevice:  *inputDev,
+		HTTPProxy:    *httpProxyFlag,
+		HTTPProxySet: httpProxySet,
 	}); err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
@@ -146,12 +166,9 @@ func main() {
 	if *demoMode {
 		svc = orca.NewDemoClient(350 * time.Millisecond)
 	} else {
-		runner = orca.NewExecRunner()
-		runner.SetProxy(cfg.HTTPProxyEnabled, cfg.HTTPProxy)
-		cli = orca.NewUnboundClient(runner)
+		var defaultProv *orca.DefaultProvisioner
+		cli, defaultProv, runner = newLiveServices(cfg)
 		svc = cli
-		defaultProv := orca.NewDefaultProvisioner()
-		defaultProv.Runner = runner
 		prov = defaultProv
 	}
 

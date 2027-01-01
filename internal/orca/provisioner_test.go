@@ -1580,3 +1580,55 @@ func TestInstallGlobalHTTPProxyPolicy(t *testing.T) {
 		}
 	})
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type errReadCloser struct {
+	err error
+}
+
+func (e errReadCloser) Read([]byte) (int, error) { return 0, e.err }
+func (e errReadCloser) Close() error             { return nil }
+
+func TestDownloadArchiveSanitizesStreamReadErrors(t *testing.T) {
+	const rawProxy = "http://alice:streamSecret77@10.0.0.5:8080"
+	const maskedProxy = "http://alice:***@10.0.0.5:8080"
+
+	httpCfg := installHTTPConfig{
+		client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: 1024,
+					Body: errReadCloser{
+						err: errors.New("proxy tunnel reset via " + rawProxy + ": unexpected EOF"),
+					},
+				}, nil
+			}),
+		},
+		rawProxy:    rawProxy,
+		maskedProxy: maskedProxy,
+	}
+
+	p := &DefaultProvisioner{
+		GOOS:       "linux",
+		GOARCH:     "arm64",
+		HomeDir:    t.TempDir(),
+		ManagedDir: filepath.Join(t.TempDir(), "managed"),
+	}
+	dest := filepath.Join(t.TempDir(), "archive.tar.gz")
+	_, _, _, err := p.downloadArchive(context.Background(), httpCfg, "http://releases.example.test/orca.tar.gz", dest, nil)
+	if err == nil {
+		t.Fatal("expected stream read error, got nil")
+	}
+	if strings.Contains(err.Error(), "streamSecret77") {
+		t.Fatalf("downloadArchive leaked proxy password on stream read error: %v", err)
+	}
+	if !strings.Contains(err.Error(), maskedProxy) {
+		t.Fatalf("expected masked proxy URL in stream read error, got: %v", err)
+	}
+}

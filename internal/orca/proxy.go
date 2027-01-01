@@ -124,7 +124,7 @@ func buildProxyEnv(baseEnv []string, enabled bool, proxyURL string) ([]string, e
 }
 
 // makeProxyFunc returns a net/http Transport.Proxy function that routes http and
-// https requests through proxyURL unless the target host matches noProxy.
+// https requests through proxyURL unless the target host is loopback or matches noProxy.
 func makeProxyFunc(proxyURL *url.URL, noProxy string) func(*http.Request) (*url.URL, error) {
 	return func(req *http.Request) (*url.URL, error) {
 		if req == nil || req.URL == nil {
@@ -134,7 +134,7 @@ func makeProxyFunc(proxyURL *url.URL, noProxy string) func(*http.Request) (*url.
 		if scheme != "http" && scheme != "https" {
 			return nil, nil
 		}
-		if shouldBypassNoProxy(req.URL, noProxy) {
+		if isLoopbackHost(req.URL.Hostname()) || shouldBypassNoProxy(req.URL, noProxy) {
 			return nil, nil
 		}
 		return proxyURL, nil
@@ -142,8 +142,11 @@ func makeProxyFunc(proxyURL *url.URL, noProxy string) func(*http.Request) (*url.
 }
 
 // proxyFromEnvironment resolves HTTP_PROXY / HTTPS_PROXY / NO_PROXY from the
-// current process environment without the process-wide sync.Once cache used by
-// http.ProxyFromEnvironment.
+// current process environment, matching Go's golang.org/x/net/http/httpproxy
+// semantics (loopback bypass, leading-dot NO_PROXY subdomain matching, and
+// scheme-specific proxy selection) without the process-wide sync.Once cache in
+// http.ProxyFromEnvironment (which ignores runtime env changes and breaks
+// t.Setenv tests).
 func proxyFromEnvironment(req *http.Request) (*url.URL, error) {
 	if req == nil || req.URL == nil {
 		return nil, nil
@@ -165,7 +168,7 @@ func proxyFromEnvironment(req *http.Request) (*url.URL, error) {
 	}
 
 	noProxy := getEnvAny("NO_PROXY", "no_proxy")
-	if isLocalhostHost(req.URL.Hostname()) || shouldBypassNoProxy(req.URL, noProxy) {
+	if isLoopbackHost(req.URL.Hostname()) || shouldBypassNoProxy(req.URL, noProxy) {
 		return nil, nil
 	}
 
@@ -175,7 +178,7 @@ func proxyFromEnvironment(req *http.Request) (*url.URL, error) {
 	}
 	parsed, err := url.Parse(candidate)
 	if err != nil {
-		return nil, fmt.Errorf("invalid proxy address %q: %w", config.MaskProxyURL(rawProxy), err)
+		return nil, fmt.Errorf("invalid proxy address %q: malformed URL", config.MaskProxyURL(rawProxy))
 	}
 	return parsed, nil
 }
@@ -189,9 +192,21 @@ func getEnvAny(names ...string) string {
 	return ""
 }
 
-func isLocalhostHost(hostname string) bool {
+// isLoopbackHost reports whether hostname is localhost, a *.localhost subdomain,
+// or a loopback IP literal (e.g. 127.0.0.1, 127.x.x.x, ::1), matching standard
+// Go httpproxy.FromEnvironment loopback bypass behavior.
+func isLoopbackHost(hostname string) bool {
 	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(hostname), "."))
-	return h == "localhost" || strings.HasSuffix(h, ".localhost")
+	if h == "" {
+		return false
+	}
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
 }
 
 // shouldBypassNoProxy reports whether targetURL matches any comma-separated rule
@@ -258,12 +273,19 @@ func shouldBypassNoProxy(targetURL *url.URL, noProxy string) bool {
 			}
 		}
 
-		// Domain / hostname match (matching both exact domain and subdomains).
-		domain := strings.TrimPrefix(strings.TrimSuffix(entryHost, "."), ".")
-		if domain == "" {
+		// Domain / hostname match (matching Go httpproxy semantics:
+		// ".example.com" matches subdomains only, while "example.com" matches
+		// both exact domain and subdomains).
+		hasLeadingDot := strings.HasPrefix(entryHost, ".")
+		domain := strings.TrimSuffix(strings.TrimPrefix(entryHost, "."), ".")
+		if domain == "" || strings.HasPrefix(domain, ".") {
 			continue
 		}
-		if host == domain || strings.HasSuffix(host, "."+domain) {
+		if hasLeadingDot {
+			if strings.HasSuffix(host, "."+domain) {
+				return true
+			}
+		} else if host == domain || strings.HasSuffix(host, "."+domain) {
 			return true
 		}
 	}

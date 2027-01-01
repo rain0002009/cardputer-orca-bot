@@ -465,7 +465,7 @@ func (a *App) renderSettingsConfigTab(c *render.Canvas) {
 		} else {
 			val := item.display(a)
 			valCol := ColText
-			if sel && (item.step != nil || item.isToggle) {
+			if sel && (item.step != nil || item.toggle != nil) {
 				val = "< " + val + " >"
 				valCol = ColAccent
 			} else if item.action != "" {

@@ -109,7 +109,7 @@ func NewDefaultProvisioner() *DefaultProvisioner {
 		ManagedDir: defaultManagedDir(home),
 		PathEnv:    os.Getenv("PATH"),
 		HTTPClient: newDefaultHTTPClient(),
-		Runner:     ExecRunner{},
+		Runner:     NewExecRunner(),
 	}
 }
 
@@ -167,7 +167,7 @@ func (p *DefaultProvisioner) runner() CommandRunner {
 	if p.Runner != nil {
 		return p.Runner
 	}
-	return ExecRunner{}
+	return NewExecRunner()
 }
 
 func (p *DefaultProvisioner) httpClient() *http.Client {
@@ -742,31 +742,39 @@ func (p *DefaultProvisioner) Install(ctx context.Context, opts InstallOptions, o
 	}, nil
 }
 
-func (p *DefaultProvisioner) fetchExpectedChecksum(ctx context.Context, httpCfg installHTTPConfig, checksumsURL, archiveName string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumsURL, nil)
+func doInstallGet(ctx context.Context, httpCfg installHTTPConfig, op, targetURL string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
-		return "", fmt.Errorf("build checksums request: %w", err)
+		return nil, fmt.Errorf("build %s request: %w", op, err)
 	}
-	usedProxy := httpCfg.maskedProxy != "" && !shouldBypassNoProxy(req.URL, httpCfg.noProxy)
+	usedProxy := httpCfg.maskedProxy != "" && !isLoopbackHost(req.URL.Hostname()) && !shouldBypassNoProxy(req.URL, httpCfg.noProxy)
 	resp, err := httpCfg.client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return nil, ctx.Err()
 		}
 		err = sanitizeProxyError(err, httpCfg.rawProxy)
 		if usedProxy {
-			return "", fmt.Errorf("fetch checksums %s via proxy %s: %w", checksumsURL, httpCfg.maskedProxy, err)
+			return nil, fmt.Errorf("%s %s via proxy %s: %w", op, targetURL, httpCfg.maskedProxy, err)
 		}
-		return "", fmt.Errorf("fetch checksums %s: %w", checksumsURL, err)
+		return nil, fmt.Errorf("%s %s: %w", op, targetURL, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		if usedProxy {
+			return nil, fmt.Errorf("%s %s via proxy %s: unexpected HTTP status %d", op, targetURL, httpCfg.maskedProxy, resp.StatusCode)
+		}
+		return nil, fmt.Errorf("%s %s: unexpected HTTP status %d", op, targetURL, resp.StatusCode)
+	}
+	return resp, nil
+}
+
+func (p *DefaultProvisioner) fetchExpectedChecksum(ctx context.Context, httpCfg installHTTPConfig, checksumsURL, archiveName string) (string, error) {
+	resp, err := doInstallGet(ctx, httpCfg, "fetch checksums", checksumsURL)
+	if err != nil {
+		return "", err
 	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		if usedProxy {
-			return "", fmt.Errorf("fetch checksums %s via proxy %s: unexpected HTTP status %d", checksumsURL, httpCfg.maskedProxy, resp.StatusCode)
-		}
-		return "", fmt.Errorf("fetch checksums %s: unexpected HTTP status %d", checksumsURL, resp.StatusCode)
-	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumsBytes))
 	if err != nil {
@@ -825,30 +833,11 @@ func (p *DefaultProvisioner) downloadArchive(
 	destPath string,
 	onBytes func(downloaded, total int64),
 ) (shaHex string, downloaded int64, total int64, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, archiveURL, nil)
+	resp, err := doInstallGet(ctx, httpCfg, "download", archiveURL)
 	if err != nil {
-		return "", 0, -1, fmt.Errorf("build download request: %w", err)
-	}
-	usedProxy := httpCfg.maskedProxy != "" && !shouldBypassNoProxy(req.URL, httpCfg.noProxy)
-	resp, err := httpCfg.client.Do(req)
-	if err != nil {
-		if ctx.Err() != nil {
-			return "", 0, -1, ctx.Err()
-		}
-		err = sanitizeProxyError(err, httpCfg.rawProxy)
-		if usedProxy {
-			return "", 0, -1, fmt.Errorf("download %s via proxy %s: %w", archiveURL, httpCfg.maskedProxy, err)
-		}
-		return "", 0, -1, fmt.Errorf("download %s: %w", archiveURL, err)
+		return "", 0, -1, err
 	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		if usedProxy {
-			return "", 0, -1, fmt.Errorf("download %s via proxy %s: unexpected HTTP status %d", archiveURL, httpCfg.maskedProxy, resp.StatusCode)
-		}
-		return "", 0, -1, fmt.Errorf("download %s: unexpected HTTP status %d", archiveURL, resp.StatusCode)
-	}
 
 	total = resp.ContentLength
 	maxBytes := p.maxArchiveBytes()
@@ -906,6 +895,7 @@ func (p *DefaultProvisioner) downloadArchive(
 			if ctx.Err() != nil {
 				return "", downloaded, total, ctx.Err()
 			}
+			readErr = sanitizeProxyError(readErr, httpCfg.rawProxy)
 			return "", downloaded, total, fmt.Errorf("read download stream %s: %w", archiveURL, readErr)
 		}
 	}

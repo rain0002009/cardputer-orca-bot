@@ -100,17 +100,7 @@ func MaskProxyURL(raw string) string {
 
 	atIdx := strings.LastIndex(authority, "@")
 	if atIdx < 0 {
-		// Fallback for malformed URLs whose unescaped password contains '/', '?', or '#'.
-		lastAt := strings.LastIndex(rest, "@")
-		if lastAt < 0 {
-			return s
-		}
-		userInfo := rest[:lastAt]
-		colonIdx := strings.IndexByte(userInfo, ':')
-		if colonIdx < 0 {
-			return s
-		}
-		return schemePrefix + userInfo[:colonIdx] + ":***@" + rest[lastAt+1:]
+		return s
 	}
 
 	userInfo := authority[:atIdx]
