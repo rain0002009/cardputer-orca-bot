@@ -74,7 +74,9 @@ type Resolution struct {
 
 // InstallOptions configures Managed Orca CLI installation or update.
 type InstallOptions struct {
-	ReleaseBaseURL string
+	ReleaseBaseURL   string
+	HTTPProxyEnabled bool
+	HTTPProxy        string
 }
 
 // Provisioner resolves, installs, updates, and uninstalls Managed Orca CLI.
@@ -113,7 +115,7 @@ func NewDefaultProvisioner() *DefaultProvisioner {
 
 func newDefaultHTTPClient() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.Proxy = http.ProxyFromEnvironment
+	transport.Proxy = proxyFromEnvironment
 	transport.ResponseHeaderTimeout = 30 * time.Second
 	return &http.Client{
 		Transport: transport,
@@ -173,6 +175,48 @@ func (p *DefaultProvisioner) httpClient() *http.Client {
 		return p.HTTPClient
 	}
 	return newDefaultHTTPClient()
+}
+
+type installHTTPConfig struct {
+	client      *http.Client
+	rawProxy    string
+	maskedProxy string
+	noProxy     string
+}
+
+func (p *DefaultProvisioner) httpClientForInstall(opts InstallOptions) (installHTTPConfig, error) {
+	base := p.httpClient()
+	if !opts.HTTPProxyEnabled {
+		return installHTTPConfig{client: base}, nil
+	}
+
+	normalized, parsedProxy, err := validateEnabledProxy(opts.HTTPProxy)
+	if err != nil {
+		return installHTTPConfig{}, err
+	}
+
+	mergedNoProxy := mergeLoopbackNoProxy(extractNoProxyFromEnv(os.Environ())...)
+	proxyFn := makeProxyFunc(parsedProxy, mergedNoProxy)
+
+	clientCopy := *base
+	var transport *http.Transport
+	switch tr := base.Transport.(type) {
+	case nil:
+		transport = http.DefaultTransport.(*http.Transport).Clone()
+	case *http.Transport:
+		transport = tr.Clone()
+	default:
+		transport = http.DefaultTransport.(*http.Transport).Clone()
+	}
+	transport.Proxy = proxyFn
+	clientCopy.Transport = transport
+
+	return installHTTPConfig{
+		client:      &clientCopy,
+		rawProxy:    normalized,
+		maskedProxy: config.MaskProxyURL(normalized),
+		noProxy:     mergedNoProxy,
+	}, nil
 }
 
 func (p *DefaultProvisioner) maxArchiveBytes() int64 {
@@ -595,6 +639,11 @@ func (p *DefaultProvisioner) Install(ctx context.Context, opts InstallOptions, o
 		return Resolution{}, err
 	}
 
+	httpCfg, err := p.httpClientForInstall(opts)
+	if err != nil {
+		return Resolution{}, err
+	}
+
 	managedDir, err := p.managedDir()
 	if err != nil {
 		return Resolution{}, err
@@ -629,7 +678,7 @@ func (p *DefaultProvisioner) Install(ctx context.Context, opts InstallOptions, o
 	// Stage 1: fetch and parse SHA-256 checksums.
 	report(StageChecksums, "Fetching SHA-256 checksums...", 0, -1)
 	checksumsURL := baseURL + "/" + ChecksumsFilename
-	expectedSHA, err := p.fetchExpectedChecksum(ctx, checksumsURL, archiveName)
+	expectedSHA, err := p.fetchExpectedChecksum(ctx, httpCfg, checksumsURL, archiveName)
 	if err != nil {
 		return Resolution{}, err
 	}
@@ -638,7 +687,7 @@ func (p *DefaultProvisioner) Install(ctx context.Context, opts InstallOptions, o
 	archiveURL := baseURL + "/" + archiveName
 	archivePath := filepath.Join(stagingDir, archiveName)
 	report(StageDownload, fmt.Sprintf("Downloading %s...", archiveName), 0, -1)
-	actualSHA, downloaded, total, err := p.downloadArchive(ctx, archiveURL, archivePath, func(dl, tot int64) {
+	actualSHA, downloaded, total, err := p.downloadArchive(ctx, httpCfg, archiveURL, archivePath, func(dl, tot int64) {
 		report(StageDownload, fmt.Sprintf("Downloading %s...", archiveName), dl, tot)
 	})
 	if err != nil {
@@ -693,23 +742,38 @@ func (p *DefaultProvisioner) Install(ctx context.Context, opts InstallOptions, o
 	}, nil
 }
 
-func (p *DefaultProvisioner) fetchExpectedChecksum(ctx context.Context, checksumsURL, archiveName string) (string, error) {
+func (p *DefaultProvisioner) fetchExpectedChecksum(ctx context.Context, httpCfg installHTTPConfig, checksumsURL, archiveName string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, checksumsURL, nil)
 	if err != nil {
 		return "", fmt.Errorf("build checksums request: %w", err)
 	}
-	resp, err := p.httpClient().Do(req)
+	usedProxy := httpCfg.maskedProxy != "" && !shouldBypassNoProxy(req.URL, httpCfg.noProxy)
+	resp, err := httpCfg.client.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		err = sanitizeProxyError(err, httpCfg.rawProxy)
+		if usedProxy {
+			return "", fmt.Errorf("fetch checksums %s via proxy %s: %w", checksumsURL, httpCfg.maskedProxy, err)
+		}
 		return "", fmt.Errorf("fetch checksums %s: %w", checksumsURL, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		if usedProxy {
+			return "", fmt.Errorf("fetch checksums %s via proxy %s: unexpected HTTP status %d", checksumsURL, httpCfg.maskedProxy, resp.StatusCode)
+		}
 		return "", fmt.Errorf("fetch checksums %s: unexpected HTTP status %d", checksumsURL, resp.StatusCode)
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumsBytes))
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		err = sanitizeProxyError(err, httpCfg.rawProxy)
 		return "", fmt.Errorf("read checksums %s: %w", checksumsURL, err)
 	}
 
@@ -756,6 +820,7 @@ func isValidSHA256Hex(s string) bool {
 
 func (p *DefaultProvisioner) downloadArchive(
 	ctx context.Context,
+	httpCfg installHTTPConfig,
 	archiveURL string,
 	destPath string,
 	onBytes func(downloaded, total int64),
@@ -764,13 +829,24 @@ func (p *DefaultProvisioner) downloadArchive(
 	if err != nil {
 		return "", 0, -1, fmt.Errorf("build download request: %w", err)
 	}
-	resp, err := p.httpClient().Do(req)
+	usedProxy := httpCfg.maskedProxy != "" && !shouldBypassNoProxy(req.URL, httpCfg.noProxy)
+	resp, err := httpCfg.client.Do(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", 0, -1, ctx.Err()
+		}
+		err = sanitizeProxyError(err, httpCfg.rawProxy)
+		if usedProxy {
+			return "", 0, -1, fmt.Errorf("download %s via proxy %s: %w", archiveURL, httpCfg.maskedProxy, err)
+		}
 		return "", 0, -1, fmt.Errorf("download %s: %w", archiveURL, err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		if usedProxy {
+			return "", 0, -1, fmt.Errorf("download %s via proxy %s: unexpected HTTP status %d", archiveURL, httpCfg.maskedProxy, resp.StatusCode)
+		}
 		return "", 0, -1, fmt.Errorf("download %s: unexpected HTTP status %d", archiveURL, resp.StatusCode)
 	}
 
