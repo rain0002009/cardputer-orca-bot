@@ -100,8 +100,14 @@ func TestParseRuntimePairingCode_SuggestedNameExtraction(t *testing.T) {
 	}{
 		{name: "ipv4 with port", endpoint: "ws://192.168.1.10:12345", want: "192.168.1.10"},
 		{name: "hostname with port and path", endpoint: "wss://dev.example.com:443/ws", want: "dev.example.com"},
-		{name: "ipv6 with scheme and port", endpoint: "wss://[fd00::1]:8443/ws", want: "fd00::1"},
-		{name: "bare ipv6 with port", endpoint: "[fd00::1]:8443", want: "fd00::1"},
+		{name: "ipv6 with scheme and port", endpoint: "wss://[fd00::1]:8443/ws", want: "fd00-1"},
+		{name: "bare ipv6 with port", endpoint: "[fd00::1]:8443", want: "fd00-1"},
+		{name: "ipv6 with zone id and scheme", endpoint: "wss://[fe80::1%25eth0]:8443/ws", want: "fe80-1"},
+		{name: "bare ipv6 with zone id", endpoint: "[fe80::1%25eth0]:8443", want: "fe80-1"},
+		{name: "leading and trailing dashes trimmed", endpoint: "ws://-my--box-:8080/ws", want: "my-box"},
+		{name: "leading and trailing dots trimmed", endpoint: "ws://..node.01..:8080", want: "node.01"},
+		{name: "only dashes rejected", endpoint: "ws://---:8080", want: ""},
+		{name: "dotted reserved local rejected", endpoint: "ws://.local.:8080", want: ""},
 		{name: "reserved local host", endpoint: "ws://local:8080", want: ""},
 		{name: "reserved LOCAL case-insensitive", endpoint: "ws://LOCAL:8080", want: ""},
 		{name: "reserved localhost", endpoint: "ws://localhost:8080/ws", want: ""},
@@ -148,7 +154,7 @@ func TestParseRuntimePairingCode_MobileOnlyRejected(t *testing.T) {
 			t.Errorf("ParseRuntimePairingCode(%q) err = %v, want ErrMobileOnlyPairingCode", raw, err)
 		}
 		if got != nil {
-			t.Errorf("expected nil result on mobile pairing code, got %+v", got)
+			t.Errorf("expected nil result on mobile-scoped offer, got %+v", got)
 		}
 	}
 }

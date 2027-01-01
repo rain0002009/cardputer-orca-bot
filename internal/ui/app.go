@@ -32,6 +32,14 @@ const (
 
 const defaultScanTimeout = 60 * time.Second
 
+const (
+	pairFocusName = iota
+	pairFocusCode
+	pairFocusScan
+	pairFocusSubmit
+	pairFocusCount
+)
+
 // ChatListItem flattens a Bot and one of its Chats for quick 1-click selection
 // on the compact 320x170 handheld screen.
 type ChatListItem struct {
@@ -135,19 +143,20 @@ type App struct {
 	sending      bool
 
 	// Pair environment form state
-	pairFocus int // 0=name, 1=code, 2=scan_qr, 3=submit
+	pairFocus int // pairFocusName..pairFocusSubmit
 	pairName  *input.TextInput
 	pairCode  *input.TextInput
 	pairing   bool
 
 	// Camera QR scanner state (ViewScanQR)
-	scanner     camera.Scanner
-	scanTimeout time.Duration
-	scanMu      sync.Mutex
-	scanGen     uint64
-	scanCancel  context.CancelFunc
-	scanFrame   *camera.Frame
-	scanActive  bool
+	scanner      camera.Scanner
+	scanTimeout  time.Duration
+	scanMu       sync.Mutex
+	scanGen      uint64
+	scanCancel   context.CancelFunc
+	scanFrame    *camera.Frame
+	scanWG       sync.WaitGroup
+	scanShutdown bool
 
 	// Settings & Help state
 	settingsTab      int // 0=config, 1=help
@@ -323,6 +332,25 @@ func (a *App) cancelActiveOps() {
 	a.resolveMu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+}
+
+// Shutdown cancels active background operations (including camera QR scanning)
+// and waits briefly for camera cleanup to complete before process exit.
+func (a *App) Shutdown() {
+	a.scanMu.Lock()
+	a.scanShutdown = true
+	a.scanMu.Unlock()
+	a.cancelActiveOps()
+
+	done := make(chan struct{})
+	go func() {
+		a.scanWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
 	}
 }
 
@@ -1004,12 +1032,12 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 			a.pairName.SetValue(parsed.SuggestedName)
 		}
 		a.view = ViewPair
-		a.pairFocus = 3
+		a.pairFocus = pairFocusSubmit
 		a.setStatus("扫码成功，按 Enter 确认配对")
 	case "scan_timeout":
 		a.cancelActiveScan()
 		a.view = ViewPair
-		a.pairFocus = 2
+		a.pairFocus = pairFocusScan
 		a.setStatus("扫码已超时，按 Enter 可重试")
 	case "scan_err":
 		a.cancelActiveScan()
@@ -1082,9 +1110,9 @@ func (a *App) handleTextCommit(text string) {
 		}
 	case ViewPair:
 		if !a.pairing {
-			if a.pairFocus == 0 && a.pairName.InsertText(text) {
+			if a.pairFocus == pairFocusName && a.pairName.InsertText(text) {
 				a.dirty = true
-			} else if a.pairFocus == 1 && a.pairCode.InsertText(text) {
+			} else if a.pairFocus == pairFocusCode && a.pairCode.InsertText(text) {
 				a.dirty = true
 			}
 		}
@@ -1381,9 +1409,9 @@ func (a *App) scannerAvailable() bool {
 
 func (a *App) defaultPairFocus() int {
 	if a.scannerAvailable() {
-		return 2 // 扫码配对
+		return pairFocusScan
 	}
-	return 0 // 节点名称
+	return pairFocusName
 }
 
 func (a *App) beginScanOp(parent context.Context) (context.Context, context.CancelFunc, uint64) {
@@ -1419,7 +1447,6 @@ func (a *App) cancelActiveScan() {
 	if cancel != nil {
 		cancel()
 	}
-	a.scanActive = false
 	a.scanFrame = nil
 }
 
@@ -1447,15 +1474,23 @@ func (a *App) startQRScan(ctx context.Context) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
+	a.scanMu.Lock()
+	if a.scanShutdown {
+		a.scanMu.Unlock()
+		return
+	}
+	a.scanWG.Add(1)
+	a.scanMu.Unlock()
+
 	scanCtx, cancel, gen := a.beginScanOp(parentCtx)
 	events, err := a.scanner.Start(scanCtx)
 	if err != nil {
 		a.cancelActiveScan()
+		a.scanWG.Done()
 		a.setError("摄像头异常: " + err.Error())
 		return
 	}
 
-	a.scanActive = true
 	a.scanFrame = nil
 	a.view = ViewScanQR
 	a.statusError = false
@@ -1463,26 +1498,45 @@ func (a *App) startQRScan(ctx context.Context) {
 	a.dirty = true
 
 	go func() {
+		defer a.scanWG.Done()
+		defer func() {
+			drainTimer := time.NewTimer(900 * time.Millisecond)
+			defer drainTimer.Stop()
+			for {
+				select {
+				case _, ok := <-events:
+					if !ok {
+						return
+					}
+				case <-drainTimer.C:
+					return
+				}
+			}
+		}()
 		defer cancel()
+
 		sendReliable := func(res asyncResult) {
 			select {
 			case a.resultsCh <- res:
 			case <-parentCtx.Done():
 			}
 		}
+		emitTimeoutIfExpired := func() bool {
+			if errors.Is(scanCtx.Err(), context.DeadlineExceeded) {
+				sendReliable(asyncResult{kind: "scan_timeout", gen: gen})
+				return true
+			}
+			return false
+		}
 
 		for {
 			select {
 			case <-scanCtx.Done():
-				if errors.Is(scanCtx.Err(), context.DeadlineExceeded) {
-					sendReliable(asyncResult{kind: "scan_timeout", gen: gen})
-				}
+				emitTimeoutIfExpired()
 				return
 			case ev, ok := <-events:
 				if !ok {
-					if errors.Is(scanCtx.Err(), context.DeadlineExceeded) {
-						sendReliable(asyncResult{kind: "scan_timeout", gen: gen})
-					} else if scanCtx.Err() == nil {
+					if !emitTimeoutIfExpired() && scanCtx.Err() == nil {
 						sendReliable(asyncResult{
 							kind: "scan_err",
 							gen:  gen,
@@ -1492,9 +1546,7 @@ func (a *App) startQRScan(ctx context.Context) {
 					return
 				}
 				if ev.Err != nil {
-					if errors.Is(scanCtx.Err(), context.DeadlineExceeded) {
-						sendReliable(asyncResult{kind: "scan_timeout", gen: gen})
-					} else if scanCtx.Err() == nil {
+					if !emitTimeoutIfExpired() && scanCtx.Err() == nil {
 						sendReliable(asyncResult{kind: "scan_err", gen: gen, err: ev.Err})
 					}
 					return
@@ -1503,9 +1555,7 @@ func (a *App) startQRScan(ctx context.Context) {
 					select {
 					case a.resultsCh <- asyncResult{kind: "scan_code", gen: gen, scanCode: ev.Code}:
 					case <-scanCtx.Done():
-						if errors.Is(scanCtx.Err(), context.DeadlineExceeded) {
-							sendReliable(asyncResult{kind: "scan_timeout", gen: gen})
-						}
+						emitTimeoutIfExpired()
 						return
 					}
 				}
@@ -1548,6 +1598,8 @@ func (a *App) openPairView() {
 func (a *App) handlePairKey(ctx context.Context, k input.KeyEvent) {
 	if k.Code == input.KeyEscape {
 		a.view = ViewHome
+		a.statusError = false
+		a.statusText = ""
 		if a.provisioner != nil && a.hasResolved && a.resolution.Source != orca.SourceNone && !a.hasRemoteEnvs() && len(a.items) == 0 {
 			a.setStatus("Orca CLI 已就绪，按 5/P 配对远程主机")
 		}
@@ -1562,35 +1614,35 @@ func (a *App) handlePairKey(ctx context.Context, k input.KeyEvent) {
 	}
 	switch k.Code {
 	case input.KeyTab, input.KeyDown:
-		a.pairFocus = (a.pairFocus + 1) % 4
+		a.pairFocus = (a.pairFocus + 1) % pairFocusCount
 		a.dirty = true
 		return
 	case input.KeyUp:
-		a.pairFocus = (a.pairFocus + 3) % 4
+		a.pairFocus = (a.pairFocus + pairFocusCount - 1) % pairFocusCount
 		a.dirty = true
 		return
 	case input.KeyLeft:
-		if a.pairFocus == 3 {
-			a.pairFocus = 2
+		if a.pairFocus == pairFocusSubmit {
+			a.pairFocus = pairFocusScan
 			a.dirty = true
 			return
 		}
 	case input.KeyRight:
-		if a.pairFocus == 2 {
-			a.pairFocus = 3
+		if a.pairFocus == pairFocusScan {
+			a.pairFocus = pairFocusSubmit
 			a.dirty = true
 			return
 		}
 	case input.KeyEnter:
 		switch a.pairFocus {
-		case 0:
-			a.pairFocus = 1
+		case pairFocusName:
+			a.pairFocus = pairFocusCode
 			a.dirty = true
-		case 1:
+		case pairFocusCode:
 			a.submitPair(ctx)
-		case 2:
+		case pairFocusScan:
 			a.startQRScan(ctx)
-		case 3:
+		case pairFocusSubmit:
 			a.submitPair(ctx)
 		}
 		return
@@ -1598,9 +1650,9 @@ func (a *App) handlePairKey(ctx context.Context, k input.KeyEvent) {
 	if a.pairing {
 		return
 	}
-	if a.pairFocus == 0 && a.pairName.HandleKey(k) {
+	if a.pairFocus == pairFocusName && a.pairName.HandleKey(k) {
 		a.dirty = true
-	} else if a.pairFocus == 1 && a.pairCode.HandleKey(k) {
+	} else if a.pairFocus == pairFocusCode && a.pairCode.HandleKey(k) {
 		a.dirty = true
 	}
 }

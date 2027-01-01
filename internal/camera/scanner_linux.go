@@ -3,20 +3,24 @@
 package camera
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strconv"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
 
-const rpicamProbeTimeout = 3 * time.Second
+const (
+	rpicamProbeTimeout      = 3 * time.Second
+	rpicamProbeFastWait     = 10 * time.Millisecond
+	rpicamProbeRetryBackoff = 5 * time.Second
+)
 
 // NewDefaultScanner returns the Linux rpicam-vid backed QR camera scanner.
 func NewDefaultScanner() Scanner {
@@ -25,16 +29,24 @@ func NewDefaultScanner() Scanner {
 
 // RpicamScanner streams YUV420 frames from `rpicam-vid` on Linux (Raspberry Pi / CardputerZero).
 type RpicamScanner struct {
-	probeOnce   sync.Once
-	available   bool
-	unavailMsg  string
 	rpicamPath  string
+	probe       *cameraProbe
 	streamInner *StreamScanner
 }
 
-// NewRpicamScanner creates a Scanner powered by `rpicam-vid`.
+// NewRpicamScanner creates a Scanner powered by `rpicam-vid` and starts a background
+// camera availability probe immediately if `rpicam-vid` is found on PATH.
 func NewRpicamScanner() *RpicamScanner {
 	r := &RpicamScanner{}
+	if vidPath, err := exec.LookPath("rpicam-vid"); err == nil {
+		r.rpicamPath = vidPath
+		r.probe = newCameraProbe(
+			r.runProbe,
+			hasLocalCameraDevice,
+			rpicamProbeFastWait,
+			rpicamProbeRetryBackoff,
+		)
+	}
 	r.streamInner = NewStreamScanner(
 		StreamConfig{
 			CaptureWidth:  DefaultCaptureWidth,
@@ -48,35 +60,54 @@ func NewRpicamScanner() *RpicamScanner {
 	return r
 }
 
-// Available checks once whether `rpicam-vid` and at least one camera are present,
-// caching the result so repeated UI checks never block.
+// Available returns whether `rpicam-vid` and at least one camera are available without
+// blocking the UI thread on slow hardware probes.
 func (r *RpicamScanner) Available() (bool, string) {
-	r.probeOnce.Do(func() {
-		vidPath, err := exec.LookPath("rpicam-vid")
-		if err != nil {
-			r.available = false
-			r.unavailMsg = "未检测到 rpicam-vid，无法使用摄像头扫码"
-			return
-		}
-		r.rpicamPath = vidPath
+	if r.rpicamPath == "" || r.probe == nil {
+		return false, "未检测到 rpicam-vid，无法使用摄像头扫码"
+	}
+	return r.probe.Available()
+}
 
-		probeBin := vidPath
-		if helloPath, err := exec.LookPath("rpicam-hello"); err == nil {
-			probeBin = helloPath
-		}
+func (r *RpicamScanner) runProbe() (bool, string, bool) {
+	probeBin := r.rpicamPath
+	if helloPath, err := exec.LookPath("rpicam-hello"); err == nil {
+		probeBin = helloPath
+	}
 
-		ctx, cancel := context.WithTimeout(context.Background(), rpicamProbeTimeout)
-		defer cancel()
+	ctx, cancel := context.WithTimeout(context.Background(), rpicamProbeTimeout)
+	defer cancel()
 
-		out, _ := exec.CommandContext(ctx, probeBin, "--list-cameras").CombinedOutput()
-		if !parseRpicamListCameras(string(out)) {
-			r.available = false
-			r.unavailMsg = "未检测到可用摄像头"
-			return
+	cmd := exec.CommandContext(ctx, probeBin, "--list-cameras")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid:   true,
+		Pdeathsig: syscall.SIGKILL,
+	}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil && cmd.Process.Pid > 0 {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			return cmd.Process.Kill()
 		}
-		r.available = true
-	})
-	return r.available, r.unavailMsg
+		return nil
+	}
+
+	out, _ := cmd.CombinedOutput()
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return false, "摄像头探测超时，请稍后重试", true
+	}
+	if !parseRpicamListCameras(string(out)) {
+		return false, "未检测到可用摄像头", false
+	}
+	return true, "", false
+}
+
+func hasLocalCameraDevice() bool {
+	for _, dev := range []string{"/dev/video0", "/dev/media0"} {
+		if _, err := os.Stat(dev); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // Start launches `rpicam-vid` and streams preview frames + decoded QR events until ctx is canceled.
@@ -86,9 +117,7 @@ func (r *RpicamScanner) Start(ctx context.Context) (<-chan ScanEvent, error) {
 
 func (r *RpicamScanner) openRpicamStream(_ context.Context) (io.ReadCloser, error) {
 	if r.rpicamPath == "" {
-		if ok, reason := r.Available(); !ok {
-			return nil, errors.New(reason)
-		}
+		return nil, errors.New("未检测到 rpicam-vid，无法使用摄像头扫码")
 	}
 
 	args := []string{
@@ -101,40 +130,63 @@ func (r *RpicamScanner) openRpicamStream(_ context.Context) (io.ReadCloser, erro
 		"-o", "-",
 	}
 
-	cmd := exec.Command(r.rpicamPath, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	stdout, err := cmd.StdoutPipe()
+	pr, pw, err := os.Pipe()
 	if err != nil {
 		return nil, fmt.Errorf("create rpicam-vid stdout pipe: %w", err)
 	}
-	stderr := &cappedBuffer{max: 4096}
+
+	cmd := exec.Command(r.rpicamPath, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid:   true,
+		Pdeathsig: syscall.SIGKILL,
+	}
+	cmd.Stdout = pw
+	stderr := newTailBuffer(4096)
 	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
+		_ = pr.Close()
+		_ = pw.Close()
 		return nil, fmt.Errorf("start rpicam-vid: %w", err)
 	}
+	_ = pw.Close()
 
 	return &rpicamProcessStream{
 		cmd:    cmd,
-		stdout: stdout,
+		stdout: pr,
 		stderr: stderr,
 	}, nil
 }
 
 type rpicamProcessStream struct {
 	cmd       *exec.Cmd
-	stdout    io.ReadCloser
-	stderr    *cappedBuffer
+	stdout    *os.File
+	stderr    *tailBuffer
+	closed    atomic.Bool
 	closeOnce sync.Once
-	closeErr  error
+	waitOnce  sync.Once
+	waitErr   error
+}
+
+func (p *rpicamProcessStream) wait() error {
+	p.waitOnce.Do(func() {
+		p.waitErr = p.cmd.Wait()
+	})
+	return p.waitErr
 }
 
 func (p *rpicamProcessStream) Read(b []byte) (int, error) {
 	n, err := p.stdout.Read(b)
-	if err != nil && errors.Is(err, io.EOF) {
-		if msg := strings.TrimSpace(p.stderr.String()); msg != "" {
-			return n, fmt.Errorf("rpicam-vid 退出: %s: %w", firstLine(msg), err)
+	if err != nil && errors.Is(err, io.EOF) && !p.closed.Load() {
+		waitErr := p.wait()
+		if p.closed.Load() {
+			return n, err
+		}
+		if msg := extractRpicamStderrError(p.stderr.String()); msg != "" {
+			return n, fmt.Errorf("rpicam-vid 退出: %s", msg)
+		}
+		if waitErr != nil {
+			return n, fmt.Errorf("rpicam-vid 退出: %v", waitErr)
 		}
 	}
 	return n, err
@@ -142,46 +194,14 @@ func (p *rpicamProcessStream) Read(b []byte) (int, error) {
 
 func (p *rpicamProcessStream) Close() error {
 	p.closeOnce.Do(func() {
-		_ = p.stdout.Close()
+		p.closed.Store(true)
 		if p.cmd.Process != nil && p.cmd.Process.Pid > 0 {
 			// Terminate the whole process group to ensure camera resources are freed promptly.
 			_ = syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
 			_ = p.cmd.Process.Kill()
 		}
-		p.closeErr = p.cmd.Wait()
+		_ = p.stdout.Close()
+		p.wait()
 	})
-	return p.closeErr
-}
-
-type cappedBuffer struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-	max int
-}
-
-func (c *cappedBuffer) Write(p []byte) (int, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.buf.Len() < c.max {
-		rem := c.max - c.buf.Len()
-		if len(p) > rem {
-			c.buf.Write(p[:rem])
-		} else {
-			c.buf.Write(p)
-		}
-	}
-	return len(p), nil
-}
-
-func (c *cappedBuffer) String() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.buf.String()
-}
-
-func firstLine(s string) string {
-	if idx := strings.IndexAny(s, "\r\n"); idx >= 0 {
-		return s[:idx]
-	}
-	return s
+	return p.waitErr
 }

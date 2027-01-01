@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"image/png"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1890,35 +1892,35 @@ func TestViewPairDefaultFocusAndFourStopNavigation(t *testing.T) {
 	ctx := context.Background()
 	font := render.NewBuiltinFont()
 
-	t.Run("nil or unavailable scanner defaults focus to node name (0)", func(t *testing.T) {
+	t.Run("nil or unavailable scanner defaults focus to node name", func(t *testing.T) {
 		svc := orca.NewDemoClient(0)
 		app := NewApp(svc, config.Default(), "", font)
 		if err := app.LoadInitialSync(ctx); err != nil {
 			t.Fatal(err)
 		}
 		app.HandleEvent(ctx, runeEvent('5'))
-		if app.View() != ViewPair || app.pairFocus != 0 {
-			t.Fatalf("with nil scanner: view=%v pairFocus=%d, want ViewPair/0", app.View(), app.pairFocus)
+		if app.View() != ViewPair || app.pairFocus != pairFocusName {
+			t.Fatalf("with nil scanner: view=%v pairFocus=%d, want ViewPair/%d", app.View(), app.pairFocus, pairFocusName)
 		}
 
 		// Cycle all 4 stops with Tab and back with Up
-		for _, want := range []int{1, 2, 3, 0} {
+		for _, want := range []int{pairFocusCode, pairFocusScan, pairFocusSubmit, pairFocusName} {
 			app.HandleEvent(ctx, keyEvent(input.KeyTab))
 			if app.pairFocus != want {
 				t.Fatalf("after Tab: pairFocus=%d, want %d", app.pairFocus, want)
 			}
 		}
 		app.HandleEvent(ctx, keyEvent(input.KeyUp))
-		if app.pairFocus != 3 {
-			t.Fatalf("after Up from 0: pairFocus=%d, want 3", app.pairFocus)
+		if app.pairFocus != pairFocusSubmit {
+			t.Fatalf("after Up from %d: pairFocus=%d, want %d", pairFocusName, app.pairFocus, pairFocusSubmit)
 		}
 
-		// Unavailable scanner also defaults to 0 and keeps ViewPair with friendly message when triggered
+		// Unavailable scanner also defaults to pairFocusName and keeps ViewPair with friendly message when triggered
 		app.SetScanner(newFakeScanner(false, "未检测到可用摄像头"))
 		app.HandleEvent(ctx, keyEvent(input.KeyEscape))
 		app.HandleEvent(ctx, runeEvent('p'))
-		if app.View() != ViewPair || app.pairFocus != 0 {
-			t.Fatalf("with unavailable scanner: view=%v pairFocus=%d, want ViewPair/0", app.View(), app.pairFocus)
+		if app.View() != ViewPair || app.pairFocus != pairFocusName {
+			t.Fatalf("with unavailable scanner: view=%v pairFocus=%d, want ViewPair/%d", app.View(), app.pairFocus, pairFocusName)
 		}
 		app.HandleEvent(ctx, keyEvent(input.KeyF2))
 		if app.View() != ViewPair || !app.statusError || !strings.Contains(app.statusText, "摄像头") {
@@ -1926,7 +1928,7 @@ func TestViewPairDefaultFocusAndFourStopNavigation(t *testing.T) {
 		}
 	})
 
-	t.Run("available scanner defaults focus to scan QR (2) on openPairView and post-install autoOpenPair", func(t *testing.T) {
+	t.Run("available scanner defaults focus to scan QR on openPairView and post-install autoOpenPair", func(t *testing.T) {
 		svc := &fakeService{
 			envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}},
 		}
@@ -1954,15 +1956,15 @@ func TestViewPairDefaultFocusAndFourStopNavigation(t *testing.T) {
 		waitAsyncKind(t, app, "resolve_missing")
 		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
 		waitAsyncKind(t, app, "install_done")
-		if app.View() != ViewPair || app.pairFocus != 2 {
-			t.Fatalf("post-install autoOpenPair: view=%v pairFocus=%d, want ViewPair/2", app.View(), app.pairFocus)
+		if app.View() != ViewPair || app.pairFocus != pairFocusScan {
+			t.Fatalf("post-install autoOpenPair: view=%v pairFocus=%d, want ViewPair/%d", app.View(), app.pairFocus, pairFocusScan)
 		}
 
-		// Close and reopen manually via '5' -> still defaults to 2
+		// Close and reopen manually via '5' -> still defaults to pairFocusScan
 		app.HandleEvent(ctx, keyEvent(input.KeyEscape))
 		app.HandleEvent(ctx, runeEvent('5'))
-		if app.View() != ViewPair || app.pairFocus != 2 {
-			t.Fatalf("manual openPairView: view=%v pairFocus=%d, want ViewPair/2", app.View(), app.pairFocus)
+		if app.View() != ViewPair || app.pairFocus != pairFocusScan {
+			t.Fatalf("manual openPairView: view=%v pairFocus=%d, want ViewPair/%d", app.View(), app.pairFocus, pairFocusScan)
 		}
 	})
 }
@@ -1981,10 +1983,10 @@ func TestViewScanQRLivePreviewInvalidAndValidCodesAndSubmit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Open ViewPair (defaults focus=2) and press Enter to launch ViewScanQR
+	// Open ViewPair (defaults focus=pairFocusScan) and press Enter to launch ViewScanQR
 	app.HandleEvent(ctx, runeEvent('5'))
-	if app.View() != ViewPair || app.pairFocus != 2 {
-		t.Fatalf("expected ViewPair focus=2, got view=%v focus=%d", app.View(), app.pairFocus)
+	if app.View() != ViewPair || app.pairFocus != pairFocusScan {
+		t.Fatalf("expected ViewPair focus=%d, got view=%v focus=%d", pairFocusScan, app.View(), app.pairFocus)
 	}
 	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
 	if app.View() != ViewScanQR {
@@ -2066,8 +2068,8 @@ func TestViewScanQRLivePreviewInvalidAndValidCodesAndSubmit(t *testing.T) {
 	if app.View() != ViewPair {
 		t.Fatalf("expected ViewPair after valid QR decode, got %v", app.View())
 	}
-	if app.pairFocus != 3 {
-		t.Fatalf("expected pairFocus=3 (确认配对), got %d", app.pairFocus)
+	if app.pairFocus != pairFocusSubmit {
+		t.Fatalf("expected pairFocus=%d (确认配对), got %d", pairFocusSubmit, app.pairFocus)
 	}
 	if app.pairCode.Value() != validCode {
 		t.Fatalf("pairCode = %q, want %q", app.pairCode.Value(), validCode)
@@ -2108,11 +2110,11 @@ func TestViewScanQRPreservesCustomNodeNameAndF2Shortcut(t *testing.T) {
 	}
 
 	app.HandleEvent(ctx, runeEvent('5'))
-	// Move from focus=2 to focus=0 (节点名称) and type custom name
+	// Move from pairFocusScan to pairFocusName (节点名称) and type custom name
 	app.HandleEvent(ctx, keyEvent(input.KeyUp))
 	app.HandleEvent(ctx, keyEvent(input.KeyUp))
-	if app.pairFocus != 0 {
-		t.Fatalf("pairFocus = %d, want 0", app.pairFocus)
+	if app.pairFocus != pairFocusName {
+		t.Fatalf("pairFocus = %d, want %d", app.pairFocus, pairFocusName)
 	}
 	app.HandleEvent(ctx, input.Event{Kind: input.EventTextCommit, Text: "office-box"})
 
@@ -2126,8 +2128,8 @@ func TestViewScanQRPreservesCustomNodeNameAndF2Shortcut(t *testing.T) {
 	scanner.events() <- camera.ScanEvent{Code: validCode}
 	waitAsyncKind(t, app, "scan_code")
 
-	if app.View() != ViewPair || app.pairFocus != 3 {
-		t.Fatalf("after valid scan: view=%v focus=%d, want ViewPair/3", app.View(), app.pairFocus)
+	if app.View() != ViewPair || app.pairFocus != pairFocusSubmit {
+		t.Fatalf("after valid scan: view=%v focus=%d, want ViewPair/%d", app.View(), app.pairFocus, pairFocusSubmit)
 	}
 	if app.pairName.Value() != "office-box" {
 		t.Fatalf("custom pairName was overwritten: got %q, want office-box", app.pairName.Value())
@@ -2203,8 +2205,8 @@ func TestViewScanQREscTimeoutErrorQuitAndStaleGeneration(t *testing.T) {
 		if scanner.ctx().Err() == nil {
 			t.Fatal("expected scanner context canceled after timeout")
 		}
-		if app.View() != ViewPair || app.pairFocus != 2 {
-			t.Fatalf("after timeout: view=%v focus=%d, want ViewPair/2", app.View(), app.pairFocus)
+		if app.View() != ViewPair || app.pairFocus != pairFocusScan {
+			t.Fatalf("after timeout: view=%v focus=%d, want ViewPair/%d", app.View(), app.pairFocus, pairFocusScan)
 		}
 		if app.statusError || app.statusText != "扫码已超时，按 Enter 可重试" {
 			t.Fatalf("unexpected timeout status: err=%v text=%q", app.statusError, app.statusText)
@@ -2255,4 +2257,87 @@ func TestViewScanQREscTimeoutErrorQuitAndStaleGeneration(t *testing.T) {
 			t.Fatal("expected scanner context canceled on Ctrl+Q")
 		}
 	})
+
+	t.Run("ESC from ViewPair clears scan_err and camera-unavailable error before returning to ViewHome", func(t *testing.T) {
+		svc := &fakeService{envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}}
+
+		// Case 1: scan_err on ViewPair -> ESC clears error on ViewHome.
+		scanner := newFakeScanner(true, "")
+		app := NewApp(svc, config.Default(), "", font)
+		app.SetScanner(scanner)
+		_ = app.LoadInitialSync(ctx)
+
+		app.HandleEvent(ctx, runeEvent('5'))
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		scanner.events() <- camera.ScanEvent{Err: errors.New("rpicam-vid crashed")}
+		waitAsyncKind(t, app, "scan_err")
+		if app.View() != ViewPair || !app.statusError {
+			t.Fatalf("expected ViewPair with statusError, got view=%v err=%v", app.View(), app.statusError)
+		}
+
+		app.HandleEvent(ctx, keyEvent(input.KeyEscape))
+		if app.View() != ViewHome || app.statusError || app.statusText != "" {
+			t.Fatalf("scan_err leaked onto ViewHome: view=%v err=%v text=%q", app.View(), app.statusError, app.statusText)
+		}
+
+		// Case 2: camera-unavailable error via F2 on ViewPair -> ESC clears error on ViewHome.
+		app.SetScanner(newFakeScanner(false, "未检测到可用摄像头"))
+		app.HandleEvent(ctx, runeEvent('5'))
+		app.HandleEvent(ctx, keyEvent(input.KeyF2))
+		if app.View() != ViewPair || !app.statusError {
+			t.Fatalf("expected camera-unavailable error on ViewPair, got view=%v err=%v", app.View(), app.statusError)
+		}
+		app.HandleEvent(ctx, keyEvent(input.KeyEscape))
+		if app.View() != ViewHome || app.statusError || app.statusText != "" {
+			t.Fatalf("camera-unavailable error leaked onto ViewHome: view=%v err=%v text=%q", app.View(), app.statusError, app.statusText)
+		}
+	})
+
+	t.Run("Shutdown cancels active camera scan and waits for stream cleanup", func(t *testing.T) {
+		svc := &fakeService{envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}}
+		var streamClosed atomic.Bool
+
+		streamScanner := camera.NewStreamScanner(
+			camera.StreamConfig{},
+			func(_ context.Context) (io.ReadCloser, error) {
+				pr, pw := io.Pipe()
+				return &delayedCloseReadCloser{
+					ReadCloser: pr,
+					onClose: func() {
+						time.Sleep(60 * time.Millisecond)
+						_ = pw.Close()
+						streamClosed.Store(true)
+					},
+				}, nil
+			},
+			func() (bool, string) { return true, "" },
+		)
+
+		app := NewApp(svc, config.Default(), "", font)
+		app.SetScanner(streamScanner)
+		_ = app.LoadInitialSync(ctx)
+
+		app.HandleEvent(ctx, runeEvent('5'))
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		if app.View() != ViewScanQR {
+			t.Fatalf("expected ViewScanQR, got %v", app.View())
+		}
+
+		app.Shutdown()
+		if !streamClosed.Load() {
+			t.Fatal("expected Shutdown() to wait for camera stream Close() cleanup to finish before returning")
+		}
+	})
+}
+
+type delayedCloseReadCloser struct {
+	io.ReadCloser
+	onClose func()
+}
+
+func (d *delayedCloseReadCloser) Close() error {
+	if d.onClose != nil {
+		d.onClose()
+	}
+	return d.ReadCloser.Close()
 }

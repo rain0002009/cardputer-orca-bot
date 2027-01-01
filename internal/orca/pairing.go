@@ -148,9 +148,37 @@ func extractSuggestedName(endpoint string) string {
 		host = strings.TrimSpace(u.Hostname())
 	}
 
-	lower := strings.ToLower(host)
-	if host == "" || lower == "local" || lower == "localhost" {
+	if idx := strings.IndexByte(host, '%'); idx >= 0 {
+		host = host[:idx]
+	}
+
+	var b strings.Builder
+	b.Grow(len(host))
+	prevDash := false
+	for i := 0; i < len(host); i++ {
+		ch := host[i]
+		allowed := (ch >= 'A' && ch <= 'Z') ||
+			(ch >= 'a' && ch <= 'z') ||
+			(ch >= '0' && ch <= '9') ||
+			ch == '.' || ch == '_' || ch == '-'
+		if !allowed {
+			ch = '-'
+		}
+		if ch == '-' {
+			if prevDash {
+				continue
+			}
+			prevDash = true
+		} else {
+			prevDash = false
+		}
+		b.WriteByte(ch)
+	}
+
+	sanitized := strings.Trim(b.String(), "-.")
+	lower := strings.ToLower(sanitized)
+	if sanitized == "" || lower == "local" || lower == "localhost" {
 		return ""
 	}
-	return host
+	return sanitized
 }

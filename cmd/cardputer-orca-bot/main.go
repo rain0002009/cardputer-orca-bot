@@ -190,6 +190,7 @@ func main() {
 	defer cancel()
 
 	app := ui.NewApp(svc, cfg, cfgPath, font)
+	defer app.Shutdown()
 	if !*demoMode {
 		app.SetScanner(camera.NewDefaultScanner())
 	}

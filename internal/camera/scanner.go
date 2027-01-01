@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/makiuchi-d/gozxing"
 	"github.com/makiuchi-d/gozxing/qrcode"
@@ -356,6 +357,9 @@ func (s *StreamScanner) Start(ctx context.Context) (<-chan ScanEvent, error) {
 				return
 			}
 			if code, ok := DecodeQRFromGray(gray); ok {
+				if runCtx.Err() != nil {
+					return
+				}
 				select {
 				case events <- ScanEvent{Code: code}:
 				case <-runCtx.Done():
@@ -368,16 +372,16 @@ func (s *StreamScanner) Start(ctx context.Context) (<-chan ScanEvent, error) {
 	go func() {
 		var readErr error
 		defer func() {
+			cancel()
 			close(qrJobs)
 			qrWG.Wait()
-			if readErr != nil && runCtx.Err() == nil {
+			<-watcherDone
+			if readErr != nil && ctx.Err() == nil {
 				select {
 				case events <- ScanEvent{Err: readErr}:
-				case <-runCtx.Done():
+				case <-ctx.Done():
 				}
 			}
-			cancel()
-			<-watcherDone
 			close(events)
 		}()
 
@@ -388,8 +392,8 @@ func (s *StreamScanner) Start(ctx context.Context) (<-chan ScanEvent, error) {
 			}
 			if _, err := io.ReadFull(stream, buf); err != nil {
 				if runCtx.Err() == nil {
-					if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-						readErr = fmt.Errorf("摄像头视频流已意外结束: %w", err)
+					if err == io.EOF || err == io.ErrUnexpectedEOF {
+						readErr = errors.New("摄像头视频流已意外结束")
 					} else {
 						readErr = err
 					}
@@ -475,4 +479,226 @@ func parseRpicamListCameras(output string) bool {
 		}
 	}
 	return false
+}
+
+// tailBuffer is a concurrency-safe ring buffer retaining the last max bytes written.
+type tailBuffer struct {
+	mu   sync.Mutex
+	buf  []byte
+	max  int
+	pos  int
+	full bool
+}
+
+func newTailBuffer(max int) *tailBuffer {
+	if max <= 0 {
+		max = 4096
+	}
+	return &tailBuffer{
+		buf: make([]byte, max),
+		max: max,
+	}
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	origLen := len(p)
+	if origLen == 0 {
+		return 0, nil
+	}
+	if len(p) >= t.max {
+		copy(t.buf, p[len(p)-t.max:])
+		t.pos = 0
+		t.full = true
+		return origLen, nil
+	}
+
+	first := t.max - t.pos
+	if len(p) <= first {
+		copy(t.buf[t.pos:], p)
+		t.pos += len(p)
+		if t.pos == t.max {
+			t.pos = 0
+			t.full = true
+		}
+	} else {
+		copy(t.buf[t.pos:], p[:first])
+		rem := len(p) - first
+		copy(t.buf[0:], p[first:])
+		t.pos = rem
+		t.full = true
+	}
+	return origLen, nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if !t.full {
+		return string(t.buf[:t.pos])
+	}
+	out := make([]byte, t.max)
+	n := copy(out, t.buf[t.pos:])
+	copy(out[n:], t.buf[:t.pos])
+	return string(out)
+}
+
+// extractRpicamStderrError selects the most relevant trailing error line from
+// rpicam-vid/libcamera stderr: preferring the last line containing "error" or
+// "failed" (case-insensitive), else the last non-INFO non-empty line, else the
+// last non-empty line.
+func extractRpicamStderrError(raw string) string {
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	lines := strings.Split(normalized, "\n")
+
+	var lastNonInfo string
+	var lastNonEmpty string
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		if lastNonEmpty == "" {
+			lastNonEmpty = line
+		}
+		lower := strings.ToLower(line)
+		if strings.Contains(lower, "error") || strings.Contains(lower, "failed") {
+			return line
+		}
+		if lastNonInfo == "" && !isRpicamInfoLine(line) {
+			lastNonInfo = line
+		}
+	}
+	if lastNonInfo != "" {
+		return lastNonInfo
+	}
+	return lastNonEmpty
+}
+
+func isRpicamInfoLine(line string) bool {
+	return strings.Contains(line, " INFO ") ||
+		strings.HasPrefix(line, "INFO ") ||
+		strings.HasPrefix(line, "INFO:") ||
+		strings.HasPrefix(line, "[INFO]")
+}
+
+type probeState int
+
+const (
+	probePending probeState = iota
+	probeReady
+	probeTimedOut
+)
+
+// cameraProbe runs a potentially slow camera availability probe asynchronously
+// so UI callers never block for seconds, and retries after transient timeouts.
+type cameraProbe struct {
+	mu           sync.Mutex
+	state        probeState
+	available    bool
+	unavailMsg   string
+	running      bool
+	done         chan struct{}
+	retryAfter   time.Time
+	runFn        func() (avail bool, unavailMsg string, timedOut bool)
+	localCheckFn func() bool
+	fastWait     time.Duration
+	retryBackoff time.Duration
+	nowFn        func() time.Time
+}
+
+func newCameraProbe(
+	runFn func() (bool, string, bool),
+	localCheckFn func() bool,
+	fastWait time.Duration,
+	retryBackoff time.Duration,
+) *cameraProbe {
+	p := &cameraProbe{
+		state:        probePending,
+		runFn:        runFn,
+		localCheckFn: localCheckFn,
+		fastWait:     fastWait,
+		retryBackoff: retryBackoff,
+		nowFn:        time.Now,
+	}
+	p.mu.Lock()
+	p.startLocked()
+	p.mu.Unlock()
+	return p
+}
+
+func (p *cameraProbe) startLocked() chan struct{} {
+	if p.running && p.done != nil {
+		return p.done
+	}
+	done := make(chan struct{})
+	p.done = done
+	p.running = true
+	p.state = probePending
+
+	go func() {
+		defer close(done)
+		avail, msg, timedOut := p.runFn()
+
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.running = false
+		if timedOut {
+			p.state = probeTimedOut
+			p.available = false
+			p.unavailMsg = msg
+			p.retryAfter = p.nowFn().Add(p.retryBackoff)
+			return
+		}
+		p.state = probeReady
+		p.available = avail
+		p.unavailMsg = msg
+	}()
+	return done
+}
+
+func (p *cameraProbe) Available() (bool, string) {
+	p.mu.Lock()
+	switch p.state {
+	case probeReady:
+		avail, msg := p.available, p.unavailMsg
+		p.mu.Unlock()
+		return avail, msg
+	case probeTimedOut:
+		if p.nowFn().Before(p.retryAfter) {
+			avail, msg := p.available, p.unavailMsg
+			p.mu.Unlock()
+			return avail, msg
+		}
+		done := p.startLocked()
+		p.mu.Unlock()
+		return p.waitBrieflyOrFallback(done)
+	default:
+		done := p.startLocked()
+		p.mu.Unlock()
+		return p.waitBrieflyOrFallback(done)
+	}
+}
+
+func (p *cameraProbe) waitBrieflyOrFallback(done chan struct{}) (bool, string) {
+	if done != nil && p.fastWait > 0 {
+		timer := time.NewTimer(p.fastWait)
+		select {
+		case <-done:
+			timer.Stop()
+			p.mu.Lock()
+			avail, msg := p.available, p.unavailMsg
+			p.mu.Unlock()
+			return avail, msg
+		case <-timer.C:
+		}
+	}
+	if p.localCheckFn != nil && p.localCheckFn() {
+		return true, ""
+	}
+	return false, "正在检测摄像头，请稍候重试"
 }

@@ -367,16 +367,16 @@ func (a *App) renderPair(c *render.Canvas) {
 	c.DrawRect(8, 24, 304, 122, ColBorder)
 
 	a.font.DrawText(c, image.Rect(14, 27, 306, 42), 14, 28, "节点名称 (如 my-server):", ColTextMuted)
-	a.renderTextInputBox(c, 14, 43, 292, 19, a.pairName, "输入本地保存名称", a.pairFocus == 0 && !a.pairing)
+	a.renderTextInputBox(c, 14, 43, 292, 19, a.pairName, "输入本地保存名称", a.pairFocus == pairFocusName && !a.pairing)
 
 	a.font.DrawText(c, image.Rect(14, 64, 306, 79), 14, 65, "配对码 (orca://pair?code=...):", ColTextMuted)
-	a.renderTextInputBox(c, 14, 80, 292, 19, a.pairCode, "扫码或输入 orca://pair 配对码", a.pairFocus == 1 && !a.pairing)
+	a.renderTextInputBox(c, 14, 80, 292, 19, a.pairCode, "扫码或输入 orca://pair 配对码", a.pairFocus == pairFocusCode && !a.pairing)
 
-	// Button row: [扫码配对] (focus 2) and [确认配对] (focus 3)
+	// Button row: [扫码配对] (pairFocusScan) and [确认配对] (pairFocusSubmit)
 	scanBtnCol := ColButtonDim
 	scanBtnBorder := ColBorder
 	scanTxtCol := ColText
-	if a.pairFocus == 2 {
+	if a.pairFocus == pairFocusScan {
 		scanBtnCol = ColButtonBg
 		scanBtnBorder = ColFocusBorder
 	} else if !a.scannerAvailable() {
@@ -390,7 +390,7 @@ func (a *App) renderPair(c *render.Canvas) {
 
 	subBtnCol := ColButtonDim
 	subBtnBorder := ColBorder
-	if a.pairFocus == 3 {
+	if a.pairFocus == pairFocusSubmit {
 		subBtnCol = ColButtonBg
 		subBtnBorder = ColFocusBorder
 	}
