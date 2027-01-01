@@ -15,7 +15,7 @@ var helpLines = []string{
 	"【首页 / Bot 列表】",
 	"  方向键 或 F/X: 上下选择会话",
 	"  Z/C / Tab / 4: 切换 Orca 节点",
-	"  5 / P: 配对远程主机 (orca://pair)",
+	"  5 / P: 配对远程主机 (支持 F2 摄像头扫码)",
 	"  6 / Ctrl+R / F5: 刷新 Bot 列表",
 	"  Enter: 进入选中会话",
 	"  7 / F1 / fn+H: 设置与快捷键帮助",
@@ -39,6 +39,8 @@ func (a *App) Render(c *render.Canvas) {
 		a.renderChat(c)
 	case ViewPair:
 		a.renderPair(c)
+	case ViewScanQR:
+		a.renderScanQR(c)
 	case ViewSettings:
 		a.renderSettings(c)
 	case ViewInstall:
@@ -364,35 +366,108 @@ func (a *App) renderPair(c *render.Canvas) {
 	c.FillRoundedRect(8, 24, 304, 122, 2, ColCardBg)
 	c.DrawRect(8, 24, 304, 122, ColBorder)
 
-	a.font.DrawText(c, image.Rect(14, 28, 306, 44), 14, 29, "节点名称 (如 my-server):", ColTextMuted)
-	a.renderTextInputBox(c, 14, 44, 292, 19, a.pairName, "输入本地保存名称", a.pairFocus == 0 && !a.pairing)
+	a.font.DrawText(c, image.Rect(14, 27, 306, 42), 14, 28, "节点名称 (如 my-server):", ColTextMuted)
+	a.renderTextInputBox(c, 14, 43, 292, 19, a.pairName, "输入本地保存名称", a.pairFocus == 0 && !a.pairing)
 
-	a.font.DrawText(c, image.Rect(14, 68, 306, 84), 14, 69, "配对码 (orca://pair?code=...):", ColTextMuted)
-	a.renderTextInputBox(c, 14, 84, 292, 19, a.pairCode, "粘贴或输入 orca://pair 配对码", a.pairFocus == 1 && !a.pairing)
+	a.font.DrawText(c, image.Rect(14, 64, 306, 79), 14, 65, "配对码 (orca://pair?code=...):", ColTextMuted)
+	a.renderTextInputBox(c, 14, 80, 292, 19, a.pairCode, "扫码或输入 orca://pair 配对码", a.pairFocus == 1 && !a.pairing)
 
-	btnCol := ColButtonDim
-	btnBorder := ColBorder
+	// Button row: [扫码配对] (focus 2) and [确认配对] (focus 3)
+	scanBtnCol := ColButtonDim
+	scanBtnBorder := ColBorder
+	scanTxtCol := ColText
 	if a.pairFocus == 2 {
-		btnCol = ColButtonBg
-		btnBorder = ColFocusBorder
+		scanBtnCol = ColButtonBg
+		scanBtnBorder = ColFocusBorder
+	} else if !a.scannerAvailable() {
+		scanTxtCol = ColTextMuted
 	}
-	c.FillRoundedRect(14, 112, 112, 22, 2, btnCol)
-	c.DrawRect(14, 112, 112, 22, btnBorder)
-	btnTxt := "确认配对"
+	c.FillRoundedRect(14, 105, 140, 21, 2, scanBtnCol)
+	c.DrawRect(14, 105, 140, 21, scanBtnBorder)
+	scanTxt := "扫码配对 (F2)"
+	stw := a.font.MeasureWidth(scanTxt)
+	a.font.DrawText(c, image.Rect(14, 105, 154, 126), 14+(140-stw)/2, 108, scanTxt, scanTxtCol)
+
+	subBtnCol := ColButtonDim
+	subBtnBorder := ColBorder
+	if a.pairFocus == 3 {
+		subBtnCol = ColButtonBg
+		subBtnBorder = ColFocusBorder
+	}
+	c.FillRoundedRect(162, 105, 144, 21, 2, subBtnCol)
+	c.DrawRect(162, 105, 144, 21, subBtnBorder)
+	subTxt := "确认配对"
 	if a.pairing {
-		btnTxt = "连接中..."
+		subTxt = "连接中..."
 	}
-	tw := a.font.MeasureWidth(btnTxt)
-	a.font.DrawText(c, image.Rect(14, 112, 126, 134), 14+(112-tw)/2, 116, btnTxt, ColText)
+	tw := a.font.MeasureWidth(subTxt)
+	a.font.DrawText(c, image.Rect(162, 105, 306, 126), 162+(144-tw)/2, 108, subTxt, ColText)
 
-	hint := "调用 orca environment add 保存"
-	if a.statusError {
-		a.font.DrawText(c, image.Rect(132, 114, 306, 134), 132, 116, a.font.Truncate(a.statusText, 172), ColError)
+	if !a.statusError && a.statusText != "" {
+		a.font.DrawText(c, image.Rect(14, 129, 306, 144), 14, 130, a.font.Truncate(a.statusText, 290), ColTeal)
 	} else {
-		a.font.DrawText(c, image.Rect(132, 114, 306, 134), 132, 116, a.font.Truncate(hint, 172), ColTextDim)
+		hint := "调用 orca environment add 保存"
+		a.font.DrawText(c, image.Rect(14, 129, 306, 144), 14, 130, a.font.Truncate(hint, 290), ColTextDim)
 	}
 
-	a.renderFooter(c, "Tab切换输入框  Enter确认配对  ESC取消返回")
+	a.renderFooter(c, "Tab切换  F2扫码  Enter确认  ESC取消")
+}
+
+func (a *App) renderScanQR(c *render.Canvas) {
+	const (
+		viewTop = 19
+		viewH   = 132 // y=19..151
+	)
+
+	// Dark viewport background
+	c.FillRect(0, viewTop, render.ScreenWidth, viewH, color.RGBA{R: 8, G: 12, B: 20, A: 255})
+
+	// Live camera preview frame or startup placeholder
+	if a.scanFrame != nil && a.scanFrame.Width > 0 && a.scanFrame.Height > 0 &&
+		len(a.scanFrame.RGBA) >= a.scanFrame.Width*a.scanFrame.Height*4 {
+		dstX := (render.ScreenWidth - a.scanFrame.Width) / 2
+		dstY := viewTop + (viewH-a.scanFrame.Height)/2
+		c.BlitRGBA(dstX, dstY, a.scanFrame.Width, a.scanFrame.Height, a.scanFrame.RGBA)
+	} else {
+		msg := "正在启动摄像头..."
+		mw := a.font.MeasureWidth(msg)
+		mx := (render.ScreenWidth - mw) / 2
+		my := viewTop + (viewH-a.font.LineHeight())/2
+		a.font.DrawText(c, image.Rect(0, viewTop, render.ScreenWidth, viewTop+viewH), mx, my, msg, ColTextMuted)
+	}
+
+	// Centered square viewfinder corner brackets overlay
+	const (
+		boxSize = 96
+		arm     = 14
+		thick   = 2
+	)
+	fx := (render.ScreenWidth - boxSize) / 2
+	fy := viewTop + (viewH-boxSize)/2
+	bracketCol := ColAccent
+	if a.statusError {
+		bracketCol = ColError
+	}
+	shadowCol := color.RGBA{R: 0, G: 0, B: 0, A: 180}
+
+	drawCorner := func(hx, hy, hw, hh, vx, vy, vw, vh int) {
+		c.FillRect(hx-1, hy-1, hw+2, hh+2, shadowCol)
+		c.FillRect(vx-1, vy-1, vw+2, vh+2, shadowCol)
+		c.FillRect(hx, hy, hw, hh, bracketCol)
+		c.FillRect(vx, vy, vw, vh, bracketCol)
+	}
+	// Top-left
+	drawCorner(fx, fy, arm, thick, fx, fy, thick, arm)
+	// Top-right
+	drawCorner(fx+boxSize-arm, fy, arm, thick, fx+boxSize-thick, fy, thick, arm)
+	// Bottom-left
+	drawCorner(fx, fy+boxSize-thick, arm, thick, fx, fy+boxSize-arm, thick, arm)
+	// Bottom-right
+	drawCorner(fx+boxSize-arm, fy+boxSize-thick, arm, thick, fx+boxSize-thick, fy+boxSize-arm, thick, arm)
+
+	// Re-assert crisp header and footer above preview frame
+	a.renderHeader(c, "扫码配对远程节点", "扫描中...")
+	a.renderFooter(c, "对准 orca pair 二维码  ESC取消")
 }
 
 func (a *App) renderSettings(c *render.Canvas) {

@@ -31,7 +31,7 @@
     },
     "share_code": "ORCA",
     "permissions": {
-      "camera": false,
+      "camera": true,
       "microphone": false,
       "imu": false,
       "network": true,

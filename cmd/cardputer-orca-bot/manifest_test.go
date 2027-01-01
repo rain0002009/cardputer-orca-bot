@@ -71,7 +71,7 @@ func TestAppBuilderManifestAndAssetsCompliance(t *testing.T) {
 	}
 
 	wantPerms := map[string]bool{
-		"camera":              false,
+		"camera":              true,
 		"microphone":          false,
 		"imu":                 false,
 		"network":             true,

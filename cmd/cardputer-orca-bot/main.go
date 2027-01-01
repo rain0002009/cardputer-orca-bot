@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/wuji/cardputer-orca-bot/internal/camera"
 	"github.com/wuji/cardputer-orca-bot/internal/config"
 	"github.com/wuji/cardputer-orca-bot/internal/orca"
 	"github.com/wuji/cardputer-orca-bot/internal/platform"
@@ -189,6 +190,9 @@ func main() {
 	defer cancel()
 
 	app := ui.NewApp(svc, cfg, cfgPath, font)
+	if !*demoMode {
+		app.SetScanner(camera.NewDefaultScanner())
+	}
 	if prov != nil && cli != nil {
 		app.SetProvisioner(prov, *orcaBinFlag != "", cli.SetBin)
 	}
