@@ -51,6 +51,79 @@ func TestEvdevDecoderKeysAndModifiers(t *testing.T) {
 	}
 }
 
+func TestEvdevDecoderCardputerZeroSymLayer(t *testing.T) {
+	dec := NewEvdevDecoder(EvdevLayoutCardputerZero)
+
+	// Verify all 32 SYM-layer keycodes from /usr/share/keymaps/tca8418_keypad_m5stack_keymap.map
+	symCases := map[uint16]rune{
+		KeyLeftBrace:        '!',
+		KeyRightBrace:       '@',
+		KeySemicolon:        '#',
+		KeyApostrophe:       '$',
+		KeyGrave:            '%',
+		KeyBackslash:        '^',
+		KeyComma:            '&',
+		KeyDot:              '*',
+		KeySlash:            '(',
+		KeyKPJPComma:        ')',
+		KeyKPAsterisk:       '~',
+		KeyNumLock:          '`',
+		KeyScrollLock:       '_',
+		KeyKP7:              '-',
+		KeyKP8:              '+',
+		KeyKP9:              '=',
+		KeyKPMinus:          '[',
+		KeyKP4:              ']',
+		KeyKP5:              '{',
+		KeyKP6:              '}',
+		KeyKP1:              ';',
+		KeyKP2:              ':',
+		KeyKP3:              '\'',
+		KeyKP0:              '"',
+		KeyKPDot:            '<',
+		KeyZenkakuHankaku:   '>',
+		Key102nd:            '\\',
+		KeyRO:               '|',
+		KeyKatakana:         ',',
+		KeyHiragana:         '.',
+		KeyHenkan:           '/',
+		KeyKatakanaHiragana: '?',
+	}
+
+	for code, want := range symCases {
+		ev, ok := dec.Decode(EvTypeKey, code, 1)
+		if !ok || ev.Key.Code != input.KeyRune || ev.Key.Rune != want {
+			t.Errorf("tca8418c SYM code %d -> got %+v (ok=%v), want rune %q", code, ev, ok, want)
+		}
+	}
+
+	// Verify typing a full proxy URL like "192.168.1.2:7890" works on tca8418c
+	seq := []uint16{Key1, Key9, Key2, KeyHiragana, Key1, Key6, Key8, KeyHiragana, Key1, KeyHiragana, Key2, KeyKP2, Key7, Key8, Key9, Key0}
+	var got []rune
+	for _, code := range seq {
+		ev, ok := dec.Decode(EvTypeKey, code, 1)
+		if !ok || ev.Key.Code != input.KeyRune {
+			t.Fatalf("expected rune for code %d, got %+v ok=%v", code, ev, ok)
+		}
+		got = append(got, ev.Key.Rune)
+	}
+	if string(got) != "192.168.1.2:7890" {
+		t.Fatalf("typed proxy = %q, want %q", string(got), "192.168.1.2:7890")
+	}
+
+	// Standard USB keyboard layout remains unchanged
+	std := NewEvdevDecoder(EvdevLayoutStandard)
+	if ev, ok := std.Decode(EvTypeKey, KeyDot, 1); !ok || ev.Key.Rune != '.' {
+		t.Fatalf("standard KeyDot -> %+v ok=%v, want '.'", ev, ok)
+	}
+	if ev, ok := std.Decode(EvTypeKey, KeySlash, 1); !ok || ev.Key.Rune != '/' {
+		t.Fatalf("standard KeySlash -> %+v ok=%v, want '/'", ev, ok)
+	}
+	if ev, ok := std.Decode(EvTypeKey, KeyKP2, 1); !ok || ev.Key.Rune != '2' {
+		t.Fatalf("standard KeyKP2 -> %+v ok=%v, want '2'", ev, ok)
+	}
+}
+
 func TestParseTTYBytes(t *testing.T) {
 	raw := []byte("\x1b[A\x1b[3~\x1bOP\x12你好\r")
 	evs := ParseTTYBytes(raw)

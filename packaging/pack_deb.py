@@ -121,11 +121,18 @@ def build_deb_pure_python(deb_path: Path, control_bytes: bytes, data_entries: li
 def build_deb_dpkg(deb_path: Path, control_bytes: bytes, data_entries: list[tuple[str, bytes, int]]):
     with tempfile.TemporaryDirectory(prefix="deb-stage-") as tmp:
         stage = Path(tmp)
-        (stage / "DEBIAN").mkdir(parents=True, exist_ok=True)
-        (stage / "DEBIAN" / "control").write_bytes(control_bytes)
+        os.chmod(stage, 0o755)
+        debian_dir = stage / "DEBIAN"
+        debian_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(debian_dir, 0o755)
+        (debian_dir / "control").write_bytes(control_bytes)
         for rel_path, content, mode in data_entries:
             dst = stage / rel_path
             dst.parent.mkdir(parents=True, exist_ok=True)
+            for parent in dst.parents:
+                if parent == stage:
+                    break
+                os.chmod(parent, 0o755)
             dst.write_bytes(content)
             os.chmod(dst, mode)
         deb_path.parent.mkdir(parents=True, exist_ok=True)

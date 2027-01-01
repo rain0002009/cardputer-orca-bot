@@ -62,27 +62,52 @@ const (
 	KeyN          = 49
 	KeyM          = 50
 	KeyComma      = 51
-	KeyDot        = 52
-	KeySlash      = 53
-	KeyRightShift = 54
-	KeyLeftAlt    = 56
-	KeySpace      = 57
-	KeyCapsLock   = 58
-	KeyF1         = 59
-	KeyF2         = 60
-	KeyF3         = 61
-	KeyF4         = 62
-	KeyF5         = 63
-	KeyF6         = 64
-	KeyF7         = 65
-	KeyF8         = 66
-	KeyF9         = 67
-	KeyF10        = 68
-	KeyF11        = 87
-	KeyF12        = 88
-	KeyKPEnter    = 96
-	KeyRightCtrl  = 97
-	KeyRightAlt   = 100
+	KeyDot              = 52
+	KeySlash            = 53
+	KeyRightShift       = 54
+	KeyKPAsterisk       = 55
+	KeyLeftAlt          = 56
+	KeySpace            = 57
+	KeyCapsLock         = 58
+	KeyF1               = 59
+	KeyF2               = 60
+	KeyF3               = 61
+	KeyF4               = 62
+	KeyF5               = 63
+	KeyF6               = 64
+	KeyF7               = 65
+	KeyF8               = 66
+	KeyF9               = 67
+	KeyF10              = 68
+	KeyNumLock          = 69
+	KeyScrollLock       = 70
+	KeyKP7              = 71
+	KeyKP8              = 72
+	KeyKP9              = 73
+	KeyKPMinus          = 74
+	KeyKP4              = 75
+	KeyKP5              = 76
+	KeyKP6              = 77
+	KeyKPPlus           = 78
+	KeyKP1              = 79
+	KeyKP2              = 80
+	KeyKP3              = 81
+	KeyKP0              = 82
+	KeyKPDot            = 83
+	KeyZenkakuHankaku   = 85
+	Key102nd            = 86
+	KeyF11              = 87
+	KeyF12              = 88
+	KeyRO               = 89
+	KeyKatakana         = 90
+	KeyHiragana         = 91
+	KeyHenkan           = 92
+	KeyKatakanaHiragana = 93
+	KeyKPJPComma        = 94
+	KeyKPEnter          = 96
+	KeyRightCtrl        = 97
+	KeyKPSlash          = 98
+	KeyRightAlt         = 100
 	KeyHome       = 102
 	KeyUp         = 103
 	KeyPageUp     = 104
@@ -150,10 +175,79 @@ var evdevRuneTable = map[uint16]keyRunePair{
 	KeyDot:        {'.', '>'},
 	KeySlash:      {'/', '?'},
 	KeySpace:      {' ', ' '},
+	KeyKPAsterisk: {'*', '*'},
+	KeyKP7:        {'7', '7'},
+	KeyKP8:        {'8', '8'},
+	KeyKP9:        {'9', '9'},
+	KeyKPMinus:    {'-', '-'},
+	KeyKP4:        {'4', '4'},
+	KeyKP5:        {'5', '5'},
+	KeyKP6:        {'6', '6'},
+	KeyKPPlus:     {'+', '+'},
+	KeyKP1:        {'1', '1'},
+	KeyKP2:        {'2', '2'},
+	KeyKP3:        {'3', '3'},
+	KeyKP0:        {'0', '0'},
+	KeyKPDot:      {'.', '.'},
+	KeyKPSlash:    {'/', '/'},
 }
+
+// cardputerZeroSymTable maps the SYM-layer keycodes emitted by CardputerZero's
+// m5stack,tca8418c driver (linux,keymap1 + /usr/share/keymaps/tca8418_keypad_m5stack_keymap.map).
+// None of these keycodes are used by the normal layer (linux,keymap) on tca8418c.
+var cardputerZeroSymTable = map[uint16]keyRunePair{
+	// Row 4 / Row 0 (SYM + 1..0)
+	KeyLeftBrace:  {'!', '!'},
+	KeyRightBrace: {'@', '@'},
+	KeySemicolon:  {'#', '#'},
+	KeyApostrophe: {'$', '$'},
+	KeyGrave:      {'%', '%'},
+	KeyBackslash:  {'^', '^'},
+	KeyComma:      {'&', '&'},
+	KeyDot:        {'*', '*'},
+	KeySlash:      {'(', '('},
+	KeyKPJPComma:  {')', ')'},
+	// Row 1 (SYM + Q..P)
+	KeyKPAsterisk: {'~', '~'},
+	KeyNumLock:    {'`', '`'},
+	KeyScrollLock: {'_', '_'},
+	KeyKP7:        {'-', '-'},
+	KeyKP8:        {'+', '+'},
+	KeyKP9:        {'=', '='},
+	KeyKPMinus:    {'[', '['},
+	KeyKP4:        {']', ']'},
+	KeyKP5:        {'{', '{'},
+	KeyKP6:        {'}', '}'},
+	// Row 2 (SYM + A..L)
+	KeyKP1:            {';', ';'},
+	KeyKP2:            {':', ':'},
+	KeyKP3:            {'\'', '\''},
+	KeyKP0:            {'"', '"'},
+	KeyKPDot:          {'<', '<'},
+	KeyZenkakuHankaku: {'>', '>'},
+	Key102nd:          {'\\', '\\'},
+	KeyRO:             {'|', '|'},
+	// Row 3 (SYM + V..M)
+	KeyKatakana:         {',', ','},
+	KeyHiragana:         {'.', '.'},
+	KeyHenkan:           {'/', '/'},
+	KeyKatakanaHiragana: {'?', '?'},
+}
+
+// EvdevLayout selects the hardware keycode-to-rune mapping table.
+type EvdevLayout int
+
+const (
+	// EvdevLayoutStandard decodes standard US PC/USB keyboards.
+	EvdevLayoutStandard EvdevLayout = iota
+	// EvdevLayoutCardputerZero decodes CardputerZero's built-in tca8418c keyboard,
+	// including its SYM-layer keycodes from tca8418_keypad_m5stack_keymap.map.
+	EvdevLayoutCardputerZero
+)
 
 // EvdevDecoder translates Linux evdev EV_KEY events into platform-neutral input.Event values.
 type EvdevDecoder struct {
+	layout     EvdevLayout
 	leftShift  bool
 	rightShift bool
 	leftCtrl   bool
@@ -161,6 +255,11 @@ type EvdevDecoder struct {
 	leftAlt    bool
 	rightAlt   bool
 	capsLock   bool
+}
+
+// NewEvdevDecoder creates an EvdevDecoder configured for the given keyboard layout.
+func NewEvdevDecoder(layout EvdevLayout) *EvdevDecoder {
+	return &EvdevDecoder{layout: layout}
 }
 
 func (d *EvdevDecoder) modifiers() input.Modifiers {
@@ -228,7 +327,16 @@ func (d *EvdevDecoder) Decode(evType, code uint16, value int32) (input.Event, bo
 		}, true
 	}
 
-	pair, ok := evdevRuneTable[code]
+	var (
+		pair keyRunePair
+		ok   bool
+	)
+	if d.layout == EvdevLayoutCardputerZero {
+		pair, ok = cardputerZeroSymTable[code]
+	}
+	if !ok {
+		pair, ok = evdevRuneTable[code]
+	}
 	if !ok {
 		return input.Event{}, false
 	}
