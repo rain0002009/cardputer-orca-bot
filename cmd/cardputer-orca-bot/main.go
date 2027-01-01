@@ -83,7 +83,7 @@ func main() {
 	var (
 		demoMode      = flag.Bool("demo", false, "run with built-in offline demo bots and chats")
 		scaleFlag     = flag.Int("scale", 0, "Windows preview integer scale factor (1-6, 0 uses config)")
-		envFlag       = flag.String("env", "", "startup Orca environment selector (e.g. local, easepi-ubuntu2)")
+		envFlag       = flag.String("env", "", "startup Orca environment selector (e.g. local, my-server)")
 		orcaBinFlag   = flag.String("orca-bin", "", "override path to orca CLI binary")
 		httpProxyFlag = flag.String("http-proxy", "", "override HTTP/HTTPS proxy URL and enable proxy for this session (e.g. 127.0.0.1:7890)")
 		fontFlag      = flag.String("font", "", "override TTF/OTF/TTC font path")

@@ -61,7 +61,7 @@ go run ./cmd/cardputer-orca-bot --demo --scale 3
 ```powershell
 go run ./cmd/cardputer-orca-bot --scale 3
 # 或指定默认进入某个已配对节点
-go run ./cmd/cardputer-orca-bot --env easepi-ubuntu2 --scale 3
+go run ./cmd/cardputer-orca-bot --env my-server --scale 3
 # 或通过命令行临时启用全局 HTTP 代理（自动规范化 host:port）
 go run ./cmd/cardputer-orca-bot --http-proxy 127.0.0.1:7890 --scale 3
 ```
@@ -97,9 +97,9 @@ CardputerZero App 启动时会自动按优先级探测本机 `Orca CLI`（显式
 2. 在你的电脑/服务器上的 Orca 中生成配对码（`orca pair`），然后在 CardputerZero 终端或本应用的「配对」界面（按 `5`/`P`）完成配对：
 
    ```bash
-   orca-ide environment add --name easepi-ubuntu2 --pairing-code "orca://pair?code=..."
+   orca-ide environment add --name my-server --pairing-code "orca://pair?code=..."
    orca-ide environment list --json
-   orca-ide bot list --environment easepi-ubuntu2 --json
+   orca-ide bot list --environment my-server --json
    ```
 
 3. 确保运行用户拥有访问 `/dev/fb0`（`video` 组）与 `/dev/input/event*`（`input` 组）的权限（CardputerZero 默认桌面/APPLaunch 用户已配置）。

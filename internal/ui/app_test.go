@@ -426,17 +426,17 @@ func TestInstallFlowWithExistingRemoteEnvsSelectsFirstRemote(t *testing.T) {
 	svc := &fakeService{
 		envs: []orca.Environment{
 			{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true},
-			{ID: "e1", Name: "easepi-ubuntu2", HostPlatform: "linux"},
+			{ID: "e1", Name: "my-server", HostPlatform: "linux"},
 			{ID: "e2", Name: "office-mac", HostPlatform: "darwin"},
 		},
 		botErrEn: map[string]error{
 			"local": errors.New("no local runtime"),
 		},
 		botsByEn: map[string][]orca.Bot{
-			"easepi-ubuntu2": {{Name: "ops-bot", Agent: "claude"}},
+			"my-server": {{Name: "ops-bot", Agent: "claude"}},
 		},
 		chats: map[string][]orca.Chat{
-			"easepi-ubuntu2/ops-bot": {{ID: "c1", Title: "Home", Home: true}},
+			"my-server/ops-bot": {{ID: "c1", Title: "Home", Home: true}},
 		},
 	}
 
@@ -468,8 +468,8 @@ func TestInstallFlowWithExistingRemoteEnvsSelectsFirstRemote(t *testing.T) {
 	if app.View() != ViewHome {
 		t.Fatalf("view = %v, want ViewHome", app.View())
 	}
-	if app.CurrentEnv() != "easepi-ubuntu2" {
-		t.Fatalf("CurrentEnv = %q, want easepi-ubuntu2", app.CurrentEnv())
+	if app.CurrentEnv() != "my-server" {
+		t.Fatalf("CurrentEnv = %q, want my-server", app.CurrentEnv())
 	}
 	if len(app.items) != 1 || app.items[0].BotName != "ops-bot" {
 		t.Fatalf("unexpected items loaded: %+v", app.items)

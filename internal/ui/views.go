@@ -364,7 +364,7 @@ func (a *App) renderPair(c *render.Canvas) {
 	c.FillRoundedRect(8, 24, 304, 122, 2, ColCardBg)
 	c.DrawRect(8, 24, 304, 122, ColBorder)
 
-	a.font.DrawText(c, image.Rect(14, 28, 306, 44), 14, 29, "节点名称 (如 easepi-ubuntu2):", ColTextMuted)
+	a.font.DrawText(c, image.Rect(14, 28, 306, 44), 14, 29, "节点名称 (如 my-server):", ColTextMuted)
 	a.renderTextInputBox(c, 14, 44, 292, 19, a.pairName, "输入本地保存名称", a.pairFocus == 0 && !a.pairing)
 
 	a.font.DrawText(c, image.Rect(14, 68, 306, 84), 14, 69, "配对码 (orca://pair?code=...):", ColTextMuted)

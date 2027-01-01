@@ -38,7 +38,7 @@ func (m *mockRunner) Run(ctx context.Context, name string, args ...string) ([]by
 func TestListEnvironments(t *testing.T) {
 	mr := &mockRunner{
 		responses: []mockResponse{{
-			stdout: `{"id":"local","ok":true,"result":{"environments":[{"id":"6302","name":"easepi-ubuntu2","hostPlatform":"linux","lastUsedAt":1798807445848}]}}`,
+			stdout: `{"id":"local","ok":true,"result":{"environments":[{"id":"6302","name":"my-server","hostPlatform":"linux","lastUsedAt":1798807445848}]}}`,
 		}},
 	}
 	cli := NewClient("orca", mr)
@@ -46,7 +46,7 @@ func TestListEnvironments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListEnvironments failed: %v", err)
 	}
-	if len(envs) != 2 || !envs[0].IsLocal || envs[1].Name != "easepi-ubuntu2" {
+	if len(envs) != 2 || !envs[0].IsLocal || envs[1].Name != "my-server" {
 		t.Fatalf("unexpected envs: %+v", envs)
 	}
 	wantArgs := []string{"environment", "list", "--json"}
@@ -80,12 +80,12 @@ func TestListBotsAndChatsAndTargetEnvironment(t *testing.T) {
 		responses: []mockResponse{
 			{
 				stdout: `{"id":"1","ok":true,"result":{"bots":[
-					{"id":"b1","name":"炸天","agent":"antigravity","chats":{"count":1,"home":true}},
-					{"id":"b2","name":"easePi","agent":"codex","server":{"name":"easepi-ubuntu2","on":"easepi-ubuntu2"}}
+					{"id":"b1","name":"local-bot","agent":"antigravity","chats":{"count":1,"home":true}},
+					{"id":"b2","name":"remote-bot","agent":"codex","server":{"name":"my-server","on":"my-server"}}
 				]}}`,
 			},
 			{
-				stdout: `{"id":"2","ok":true,"result":{"bot":"easePi","chats":[
+				stdout: `{"id":"2","ok":true,"result":{"bot":"remote-bot","chats":[
 					{"id":"736c3744-7bca-4ef6-b488-ec39a15e9d3e","title":"Home","lastAsked":"ping","lastSaid":"pong","home":true}
 				]}}`,
 			},
@@ -102,7 +102,7 @@ func TestListBotsAndChatsAndTargetEnvironment(t *testing.T) {
 	if got := bots[0].TargetEnvironment("local"); got != "local" {
 		t.Fatalf("bot0 target env = %q", got)
 	}
-	if got := bots[1].TargetEnvironment("local"); got != "easepi-ubuntu2" {
+	if got := bots[1].TargetEnvironment("local"); got != "my-server" {
 		t.Fatalf("bot1 target env = %q", got)
 	}
 
@@ -113,7 +113,7 @@ func TestListBotsAndChatsAndTargetEnvironment(t *testing.T) {
 	if len(chats) != 1 || chats[0].ID != "736c3744-7bca-4ef6-b488-ec39a15e9d3e" {
 		t.Fatalf("unexpected chats: %+v", chats)
 	}
-	wantArgs := []string{"bot", "chats", "--bot", "easePi", "--environment", "easepi-ubuntu2", "--json"}
+	wantArgs := []string{"bot", "chats", "--bot", "remote-bot", "--environment", "my-server", "--json"}
 	if !reflect.DeepEqual(mr.calls[1].args, wantArgs) {
 		t.Fatalf("chat args = %v, want %v", mr.calls[1].args, wantArgs)
 	}
@@ -131,7 +131,7 @@ func TestReadMessagesFiltersToolsAndNoReply(t *testing.T) {
 		}},
 	}
 	cli := NewClient("orca", mr)
-	tr, err := cli.ReadMessages(context.Background(), "easepi-ubuntu2", "736c", 20)
+	tr, err := cli.ReadMessages(context.Background(), "my-server", "736c", 20)
 	if err != nil {
 		t.Fatalf("ReadMessages failed: %v", err)
 	}
@@ -141,7 +141,7 @@ func TestReadMessagesFiltersToolsAndNoReply(t *testing.T) {
 	if tr.Messages[0].Role != "user" || tr.Messages[1].Text != "一切正常 ✅" {
 		t.Fatalf("unexpected messages: %+v", tr.Messages)
 	}
-	wantArgs := []string{"agent", "read", "orca_session_id:736c", "--limit", "20", "--environment", "easepi-ubuntu2", "--json"}
+	wantArgs := []string{"agent", "read", "orca_session_id:736c", "--limit", "20", "--environment", "my-server", "--json"}
 	if !reflect.DeepEqual(mr.calls[0].args, wantArgs) {
 		t.Fatalf("args = %v, want %v", mr.calls[0].args, wantArgs)
 	}
@@ -164,19 +164,19 @@ func TestSendAndWaitFlowAndTimeout(t *testing.T) {
 		},
 	}
 	cli := NewClient("orca", mr)
-	res, err := cli.SendMessage(context.Background(), "easepi-ubuntu2", "abc-123", "hello bot")
+	res, err := cli.SendMessage(context.Background(), "my-server", "abc-123", "hello bot")
 	if err != nil {
 		t.Fatalf("SendMessage failed: %v", err)
 	}
 	if res.RequestID != "req-99" || !res.Accepted {
 		t.Fatalf("unexpected SendResult: %+v", res)
 	}
-	wantSendArgs := []string{"agent", "send", "orca_session_id:abc-123", "hello bot", "--environment", "easepi-ubuntu2", "--json"}
+	wantSendArgs := []string{"agent", "send", "orca_session_id:abc-123", "hello bot", "--environment", "my-server", "--json"}
 	if !reflect.DeepEqual(mr.calls[0].args, wantSendArgs) {
 		t.Fatalf("send args = %v, want %v", mr.calls[0].args, wantSendArgs)
 	}
 
-	w1, err := cli.WaitRequest(context.Background(), "easepi-ubuntu2", res.RequestID, 45)
+	w1, err := cli.WaitRequest(context.Background(), "my-server", res.RequestID, 45)
 	if err != nil {
 		t.Fatalf("WaitRequest timeout returned err: %v", err)
 	}
@@ -184,7 +184,7 @@ func TestSendAndWaitFlowAndTimeout(t *testing.T) {
 		t.Fatalf("expected timed_out, got %+v", w1)
 	}
 
-	w2, err := cli.WaitRequest(context.Background(), "easepi-ubuntu2", res.RequestID, 45)
+	w2, err := cli.WaitRequest(context.Background(), "my-server", res.RequestID, 45)
 	if err != nil {
 		t.Fatalf("WaitRequest done failed: %v", err)
 	}

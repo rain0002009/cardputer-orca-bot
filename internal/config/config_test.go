@@ -36,7 +36,7 @@ func TestSaveAndLoadRoundTripAndNormalize(t *testing.T) {
 
 	in := Config{
 		OrcaBin:            "/usr/local/bin/orca",
-		DefaultEnvironment: "easepi-ubuntu2",
+		DefaultEnvironment: "my-server",
 		FontPath:           "/usr/share/fonts/noto/NotoSansCJK.ttc",
 		FontSize:           8,   // clamped to 12
 		WaitTimeoutSec:     999, // clamped to 600
@@ -60,7 +60,7 @@ func TestSaveAndLoadRoundTripAndNormalize(t *testing.T) {
 	if out.OrcaReleaseBaseURL != DefaultReleaseBaseURL {
 		t.Errorf("OrcaReleaseBaseURL = %q, want %q", out.OrcaReleaseBaseURL, DefaultReleaseBaseURL)
 	}
-	if out.DefaultEnvironment != "easepi-ubuntu2" {
+	if out.DefaultEnvironment != "my-server" {
 		t.Errorf("DefaultEnvironment = %q", out.DefaultEnvironment)
 	}
 	if out.FontSize != 12 {
