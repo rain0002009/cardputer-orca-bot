@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -204,4 +205,53 @@ func TestCLIErrorEnvelope(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "invalid_argument") {
 		t.Fatalf("expected invalid_argument error, got %v", err)
 	}
+}
+
+func TestClientSetBinAndGetBinConcurrency(t *testing.T) {
+	mr := &mockRunner{
+		responses: []mockResponse{
+			{stdout: `{"id":"1","ok":true,"result":{"environments":[]}}`},
+			{stdout: `{"id":"2","ok":true,"result":{"environments":[]}}`},
+		},
+	}
+	cli := NewClient("", mr)
+	if got := cli.GetBin(); got != "orca" {
+		t.Fatalf("initial GetBin = %q, want orca", got)
+	}
+	if _, err := cli.ListEnvironments(context.Background()); err != nil {
+		t.Fatalf("first ListEnvironments: %v", err)
+	}
+
+	cli.SetBin("  /managed/current/bin/orca-ide  ")
+	if got := cli.GetBin(); got != "/managed/current/bin/orca-ide" {
+		t.Fatalf("updated GetBin = %q", got)
+	}
+	if _, err := cli.ListEnvironments(context.Background()); err != nil {
+		t.Fatalf("second ListEnvironments: %v", err)
+	}
+	if mr.calls[0].name != "orca" || mr.calls[1].name != "/managed/current/bin/orca-ide" {
+		t.Fatalf("unexpected runner calls: %+v", mr.calls)
+	}
+
+	// Verify concurrent SetBin/GetBin has no races.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				cli.SetBin("/opt/orca/bin/orca-ide")
+				cli.SetBin("")
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				if b := cli.GetBin(); b == "" {
+					t.Errorf("GetBin returned empty string")
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
