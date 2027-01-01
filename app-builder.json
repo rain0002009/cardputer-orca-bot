@@ -1,0 +1,43 @@
+{
+  "package_name": "cardputer-orca-bot",
+  "version": "0.1.0",
+  "app_name": "Orca Bots",
+  "bin_name": "cardputer-orca-bot",
+  "description": "Connect and chat with local or remote Orca Bots via the local orca CLI on CardputerZero.",
+  "store": {
+    "summary": "Chat with local & remote Orca Bots via CLI on CardputerZero",
+    "description": "Native 320x170 Go GUI client for M5Stack CardputerZero that connects to local and paired remote Orca Bots using the locally installed orca CLI. Supports pairing new remote hosts (orca://pair), switching environments, browsing bots and chats, reading CJK/English wrapped message history, and sending keyboard messages without root privileges.",
+    "locales": {
+      "zh-CN": {
+        "title": "Orca Bots",
+        "summary": "在 CardputerZero 上通过 orca CLI 连接并对话本机与远程 Orca Bots"
+      }
+    },
+    "categories": [
+      "AI",
+      "Development"
+    ],
+    "screenshots": [
+      "assets/screenshots/01_bots.png",
+      "assets/screenshots/02_chat.png",
+      "assets/screenshots/03_settings.png"
+    ],
+    "icon": "assets/icon.png",
+    "license": "MIT",
+    "source_repo": "https://github.com/wuji/cardputer-orca-bot",
+    "author": {
+      "display_name": "wuji",
+      "github": "wuji"
+    },
+    "share_code": "ORCA",
+    "permissions": {
+      "camera": false,
+      "microphone": false,
+      "imu": false,
+      "network": true,
+      "additional_hardware": false,
+      "background_service": false,
+      "external_display": false
+    }
+  }
+}

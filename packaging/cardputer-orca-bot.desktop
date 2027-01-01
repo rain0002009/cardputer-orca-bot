@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=Orca Bots
+Exec=/usr/share/APPLaunch/bin/cardputer-orca-bot
+Terminal=false
+Sysplause=true
+Icon=share/images/cardputer-orca-bot.png
+Type=Application

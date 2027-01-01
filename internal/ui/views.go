@@ -1,0 +1,510 @@
+package ui
+
+import (
+	"fmt"
+	"image"
+	"image/color"
+	"strings"
+
+	"github.com/wuji/cardputer-orca-bot/internal/input"
+	"github.com/wuji/cardputer-orca-bot/internal/render"
+)
+
+var helpLines = []string{
+	"【首页 / Bot 列表】",
+	"  方向键 或 F/X: 上下选择会话",
+	"  Z/C / Tab / 4: 切换 Orca 节点",
+	"  5 / P: 配对远程主机 (orca://pair)",
+	"  6 / Ctrl+R / F5: 刷新 Bot 列表",
+	"  Enter: 进入选中会话",
+	"  7 / F1 / fn+H: 设置与快捷键帮助",
+	"  ESC (连按两次): 退出应用",
+	"【聊天界面】",
+	"  直接键入文字 + Enter: 发送并等待回复",
+	"  上/下 / PageUp/PageDown: 滚动历史消息",
+	"  左/右 / Home/End: 移动输入光标",
+	"  Backspace / fn+Backspace(Del): 删除",
+	"  Ctrl+U: 清空光标前文本  Ctrl+R/F5: 刷新",
+	"  ESC: 返回会话列表  Ctrl+Q: 立即退出",
+}
+
+// Render draws the current UI view onto the strict 320x170 canvas.
+func (a *App) Render(c *render.Canvas) {
+	c.Clear(ColBg)
+	switch a.view {
+	case ViewHome:
+		a.renderHome(c)
+	case ViewChat:
+		a.renderChat(c)
+	case ViewPair:
+		a.renderPair(c)
+	case ViewSettings:
+		a.renderSettings(c)
+	}
+}
+
+func (a *App) renderHeader(c *render.Canvas, title, rightBadge string) {
+	c.FillRect(0, 0, render.ScreenWidth, 19, ColHeaderBg)
+	c.HLine(0, 18, render.ScreenWidth, ColBorder)
+
+	// Status indicator dot
+	dotCol := ColAccent
+	if a.statusError {
+		dotCol = ColError
+	} else if a.busy || a.sending {
+		dotCol = ColWarn
+	}
+	c.FillRoundedRect(6, 6, 7, 7, 2, dotCol)
+
+	rightW := 0
+	if rightBadge != "" {
+		badgeText := a.font.Truncate(rightBadge, 128)
+		bw := a.font.MeasureWidth(badgeText) + 10
+		bx := render.ScreenWidth - bw - 4
+		badgeCol := ColPillBg
+		textCol := ColAccent
+		if a.statusError {
+			badgeCol = color.RGBA{R: 72, G: 24, B: 30, A: 255}
+			textCol = ColError
+		} else if a.busy || a.sending {
+			badgeCol = color.RGBA{R: 66, G: 46, B: 16, A: 255}
+			textCol = ColWarn
+		}
+		c.FillRoundedRect(bx, 2, bw, 14, 2, badgeCol)
+		a.font.DrawText(c, image.Rect(bx+4, 1, bx+bw-4, 17), bx+5, 2, badgeText, textCol)
+		rightW = bw + 8
+	}
+
+	titleClip := image.Rect(16, 0, render.ScreenWidth-rightW-4, 18)
+	t := a.font.Truncate(title, titleClip.Dx())
+	a.font.DrawText(c, titleClip, 17, 3, t, ColText)
+}
+
+func (a *App) renderFooter(c *render.Canvas, text string) {
+	c.FillRect(0, 151, render.ScreenWidth, 19, ColFooterBg)
+	c.HLine(0, 151, render.ScreenWidth, ColBorder)
+	clip := image.Rect(4, 152, render.ScreenWidth-4, 170)
+	col := ColTextMuted
+	if a.statusError {
+		col = ColError
+		text = a.statusText
+	}
+	a.font.DrawText(c, clip, 6, 154, a.font.Truncate(text, clip.Dx()), col)
+}
+
+func (a *App) renderHome(c *render.Canvas) {
+	badge := a.CurrentEnv()
+	if a.busy {
+		badge = "同步中..."
+	} else if a.statusError {
+		badge = "连接异常"
+	}
+	a.renderHeader(c, "Orca Bots", badge)
+
+	// Environment switcher sub-bar (y=19..36)
+	c.FillRect(0, 19, render.ScreenWidth, 17, ColSubBarBg)
+	c.HLine(0, 35, render.ScreenWidth, ColBorder)
+
+	envLabel := fmt.Sprintf("节点: %s (%d/%d)", a.CurrentEnv(), a.envIdx+1, maxInt(1, len(a.envs)))
+	a.font.DrawText(c, image.Rect(6, 20, 210, 35), 6, 21, a.font.Truncate(envLabel, 202), ColTeal)
+
+	// Quick action pills on right side of sub-bar
+	c.FillRoundedRect(216, 21, 46, 13, 2, ColPillBg)
+	a.font.DrawText(c, image.Rect(216, 20, 262, 35), 220, 21, "4切换", ColText)
+	c.FillRoundedRect(266, 21, 48, 13, 2, ColButtonBg)
+	a.font.DrawText(c, image.Rect(266, 20, 314, 35), 270, 21, "5+配对", ColText)
+
+	// Bot & Chat cards list (y=38..148, 3 visible cards * 36px)
+	listTop := 38
+	rowH := 35
+	rowGap := 2
+	visibleRows := 3
+
+	if len(a.items) == 0 {
+		msg := "当前节点暂无 Bot 会话，按 5 配对或按 6 刷新"
+		if a.busy {
+			msg = "正在读取 Orca Bots 与会话列表..."
+		}
+		a.font.DrawText(c, image.Rect(10, 74, 310, 108), 10, 78, a.font.Truncate(msg, 296), ColTextMuted)
+	} else {
+		if a.itemIdx < a.itemScroll {
+			a.itemScroll = a.itemIdx
+		}
+		if a.itemIdx >= a.itemScroll+visibleRows {
+			a.itemScroll = a.itemIdx - visibleRows + 1
+		}
+
+		for slot := 0; slot < visibleRows; slot++ {
+			idx := a.itemScroll + slot
+			if idx >= len(a.items) {
+				break
+			}
+			it := a.items[idx]
+			y := listTop + slot*(rowH+rowGap)
+			selected := idx == a.itemIdx
+
+			bg := ColCardBg
+			border := ColBorder
+			if selected {
+				bg = ColCardSelected
+				border = ColFocusBorder
+			}
+			cardW := 306
+			c.FillRoundedRect(5, y, cardW, rowH, 2, bg)
+			c.DrawRect(5, y, cardW, rowH, border)
+			if selected {
+				c.FillRect(5, y+2, 3, rowH-4, ColAccent)
+			}
+
+			// Line 1: BotName · ChatTitle  + right-aligned agent/host + relative time
+			metaRight := it.BotAgent
+			if it.RemoteHost != "" {
+				metaRight = "@" + it.RemoteHost
+			}
+			rel := formatRelTime(it.UpdatedAt)
+			if rel != "" {
+				if metaRight != "" {
+					metaRight += " " + rel
+				} else {
+					metaRight = rel
+				}
+			}
+			metaW := 0
+			if metaRight != "" {
+				metaText := a.font.Truncate(metaRight, 110)
+				metaW = a.font.MeasureWidth(metaText) + 6
+				a.font.DrawText(c, image.Rect(5+cardW-metaW, y+1, 5+cardW-4, y+19), 5+cardW-metaW+2, y+2, metaText, ColTextMuted)
+			}
+
+			head := it.BotName + " · " + it.ChatTitle
+			headMaxW := cardW - metaW - 14
+			a.font.DrawText(c, image.Rect(11, y+1, 11+headMaxW, y+19), 11, y+2, a.font.Truncate(head, headMaxW), ColText)
+
+			// Line 2: Last message preview
+			prev := a.font.Truncate(it.Preview, cardW-14)
+			a.font.DrawText(c, image.Rect(11, y+17, 5+cardW-5, y+rowH), 11, y+18, prev, ColTextMuted)
+		}
+
+		c.DrawScrollbar(314, listTop, visibleRows*(rowH+rowGap)-rowGap, len(a.items), visibleRows, a.itemScroll, ColScrollTrack, ColScrollThumb)
+	}
+
+	footer := "4切节点 5配对 6刷新 Enter进入 7设置 F1帮助"
+	if a.statusText != "" && !a.busy && strings.Contains(a.statusText, "ESC") {
+		footer = a.statusText
+	}
+	a.renderFooter(c, footer)
+}
+
+type renderedBlock struct {
+	role  string
+	label string
+	lines []string
+	h     int
+}
+
+func (a *App) renderChat(c *render.Canvas) {
+	title := "聊天"
+	badge := a.CurrentEnv()
+	if a.activeItem != nil {
+		title = a.activeItem.BotName + " · " + a.activeItem.ChatTitle
+		badge = a.activeItem.Env
+	}
+	if a.sending {
+		badge = "等待回复..."
+	} else if a.busy {
+		badge = "同步中..."
+	} else if a.statusError {
+		badge = "错误"
+	}
+	a.renderHeader(c, title, badge)
+
+	// Message viewport: y=20..146 (height 126)
+	viewX := 4
+	viewY := 20
+	viewW := 308
+	viewH := 126
+	viewClip := image.Rect(viewX, viewY, viewX+viewW, viewY+viewH)
+
+	lineH := a.font.LineHeight()
+	innerMaxW := viewW - 16
+
+	blocks := make([]renderedBlock, 0, len(a.messages))
+	totalH := 4
+	for _, m := range a.messages {
+		label := "Bot"
+		if m.Role == "user" {
+			label = "我"
+		} else if a.activeItem != nil && a.activeItem.BotName != "" {
+			label = a.activeItem.BotName
+		}
+		wrapped := a.font.WrapText(m.Text, innerMaxW)
+		// Header line inside bubble + wrapped content lines + vertical padding
+		bh := lineH + len(wrapped)*lineH + 6
+		blocks = append(blocks, renderedBlock{
+			role:  m.Role,
+			label: label,
+			lines: wrapped,
+			h:     bh,
+		})
+		totalH += bh + 4
+	}
+
+	if len(blocks) == 0 {
+		msg := "暂无历史消息，直接输入文字并按 Enter 发送"
+		if a.busy {
+			msg = "正在拉取聊天记录..."
+		}
+		a.font.DrawText(c, viewClip, 10, 68, a.font.Truncate(msg, viewW-14), ColTextMuted)
+		a.chatMaxScr = 0
+		a.chatScroll = 0
+	} else {
+		a.chatMaxScr = maxInt(0, totalH-viewH)
+		if a.chatAtBottom {
+			a.chatScroll = a.chatMaxScr
+		} else if a.chatScroll > a.chatMaxScr {
+			a.chatScroll = a.chatMaxScr
+		}
+
+		curY := viewY + 2 - a.chatScroll
+		for _, b := range blocks {
+			if curY+b.h > viewY && curY < viewY+viewH {
+				bg := ColBotBubble
+				accent := ColBotAccent
+				labelCol := ColTeal
+				bx := viewX
+				bw := viewW - 4
+				if b.role == "user" {
+					bg = ColUserBubble
+					accent = ColUserAccent
+					labelCol = ColFocusBorder
+					bx = viewX + 10
+					bw = viewW - 14
+				}
+
+				drawClip := image.Rect(bx, curY, bx+bw, curY+b.h).Intersect(viewClip)
+				if !drawClip.Empty() {
+					// Draw bubble background strictly within the visible viewport clip.
+					c.FillRoundedRect(drawClip.Min.X, drawClip.Min.Y, drawClip.Dx(), drawClip.Dy(), 2, bg)
+					accTop := maxInt(curY+2, viewY)
+					accBot := minInt(curY+b.h-2, viewY+viewH)
+					if accBot > accTop {
+						c.FillRect(bx, accTop, 2, accBot-accTop, accent)
+					}
+
+					// Label line
+					if curY+2+lineH > viewY && curY+2 < viewY+viewH {
+						a.font.DrawText(c, drawClip, bx+6, curY+2, b.label, labelCol)
+					}
+
+					// Message text lines
+					ty := curY + 2 + lineH
+					for _, ln := range b.lines {
+						if ty+lineH > viewY && ty < viewY+viewH {
+							a.font.DrawText(c, drawClip, bx+6, ty, ln, ColText)
+						}
+						ty += lineH
+					}
+				}
+			}
+			curY += b.h + 4
+		}
+
+		c.DrawScrollbar(315, viewY+2, viewH-4, totalH, viewH, a.chatScroll, ColScrollTrack, ColScrollThumb)
+	}
+
+	// Re-assert crisp header and footer boundaries above scrolled content.
+	a.renderHeader(c, title, badge)
+
+	// Bottom input bar (y=147..169)
+	c.FillRect(0, 147, render.ScreenWidth, 23, ColFooterBg)
+	c.HLine(0, 147, render.ScreenWidth, ColBorder)
+
+	boxX, boxY, boxW, boxH := 4, 149, 274, 18
+	a.renderTextInputBox(c, boxX, boxY, boxW, boxH, a.chatInput, "输入消息，Enter发送 (ESC返回)", !a.sending)
+
+	btnCol := ColButtonBg
+	btnLabel := "发送"
+	if a.sending {
+		btnCol = ColButtonDim
+		btnLabel = "..."
+	}
+	c.FillRoundedRect(281, 149, 35, 18, 2, btnCol)
+	lw := a.font.MeasureWidth(btnLabel)
+	a.font.DrawText(c, image.Rect(281, 149, 316, 167), 281+(35-lw)/2, 151, btnLabel, ColText)
+}
+
+func (a *App) renderPair(c *render.Canvas) {
+	badge := "配对"
+	if a.pairing {
+		badge = "配对中..."
+	}
+	a.renderHeader(c, "新增远程 Orca 节点", badge)
+
+	// Card container
+	c.FillRoundedRect(8, 24, 304, 122, 2, ColCardBg)
+	c.DrawRect(8, 24, 304, 122, ColBorder)
+
+	a.font.DrawText(c, image.Rect(14, 28, 306, 44), 14, 29, "节点名称 (如 easepi-ubuntu2):", ColTextMuted)
+	a.renderTextInputBox(c, 14, 44, 292, 19, a.pairName, "输入本地保存名称", a.pairFocus == 0 && !a.pairing)
+
+	a.font.DrawText(c, image.Rect(14, 68, 306, 84), 14, 69, "配对码 (orca://pair?code=...):", ColTextMuted)
+	a.renderTextInputBox(c, 14, 84, 292, 19, a.pairCode, "粘贴或输入 orca://pair 配对码", a.pairFocus == 1 && !a.pairing)
+
+	btnCol := ColButtonDim
+	btnBorder := ColBorder
+	if a.pairFocus == 2 {
+		btnCol = ColButtonBg
+		btnBorder = ColFocusBorder
+	}
+	c.FillRoundedRect(14, 112, 112, 22, 2, btnCol)
+	c.DrawRect(14, 112, 112, 22, btnBorder)
+	btnTxt := "确认配对"
+	if a.pairing {
+		btnTxt = "连接中..."
+	}
+	tw := a.font.MeasureWidth(btnTxt)
+	a.font.DrawText(c, image.Rect(14, 112, 126, 134), 14+(112-tw)/2, 116, btnTxt, ColText)
+
+	hint := "调用 orca environment add 保存"
+	if a.statusError {
+		a.font.DrawText(c, image.Rect(132, 114, 306, 134), 132, 116, a.font.Truncate(a.statusText, 172), ColError)
+	} else {
+		a.font.DrawText(c, image.Rect(132, 114, 306, 134), 132, 116, a.font.Truncate(hint, 172), ColTextDim)
+	}
+
+	a.renderFooter(c, "Tab切换输入框  Enter确认配对  ESC取消返回")
+}
+
+func (a *App) renderSettings(c *render.Canvas) {
+	badge := "配置"
+	if a.settingsTab == 1 {
+		badge = "快捷键"
+	}
+	a.renderHeader(c, "设置与帮助", badge)
+
+	// Tab strip (y=19..36)
+	c.FillRect(0, 19, render.ScreenWidth, 17, ColSubBarBg)
+	c.HLine(0, 35, render.ScreenWidth, ColBorder)
+
+	tab0Bg, tab1Bg := ColPillBg, ColSubBarBg
+	tab0Col, tab1Col := ColAccent, ColTextMuted
+	if a.settingsTab == 1 {
+		tab0Bg, tab1Bg = ColSubBarBg, ColPillBg
+		tab0Col, tab1Col = ColTextMuted, ColAccent
+	}
+	c.FillRoundedRect(6, 21, 78, 13, 2, tab0Bg)
+	a.font.DrawText(c, image.Rect(6, 20, 84, 35), 14, 21, "系统配置", tab0Col)
+	c.FillRoundedRect(88, 21, 86, 13, 2, tab1Bg)
+	a.font.DrawText(c, image.Rect(88, 20, 174, 35), 96, 21, "快捷键说明", tab1Col)
+
+	cfgLabel := a.font.Truncate("~/.config/cardputer-orca-bot", 136)
+	a.font.DrawText(c, image.Rect(178, 19, 316, 36), 180, 20, cfgLabel, ColTextDim)
+
+	if a.settingsTab == 0 {
+		a.renderSettingsConfigTab(c)
+	} else {
+		a.renderSettingsHelpTab(c)
+	}
+}
+
+func (a *App) renderSettingsConfigTab(c *render.Canvas) {
+	top := 38
+	rowH := 18
+	for i, item := range settingsSchema {
+		y := top + i*rowH
+		if y+rowH > 150 {
+			break
+		}
+		sel := i == a.settingsIdx
+		if sel {
+			c.FillRoundedRect(5, y, 310, rowH-1, 2, ColCardSelected)
+			c.FillRect(5, y+1, 2, rowH-3, ColAccent)
+		}
+		a.font.DrawText(c, image.Rect(10, y, 102, y+rowH), 10, y+2, item.label, ColTextMuted)
+
+		if sel && a.settingsEditing {
+			a.renderTextInputBox(c, 104, y, 208, rowH-1, a.settingsInput, "", true)
+		} else {
+			val := item.value(a.cfg)
+			valCol := ColText
+			if sel && item.step != nil {
+				val = "< " + val + " >"
+				valCol = ColAccent
+			}
+			a.font.DrawText(c, image.Rect(104, y, 312, y+rowH), 106, y+2, a.font.Truncate(val, 204), valCol)
+		}
+	}
+
+	footer := "上下选择  Enter编辑  左右调数值  Tab看帮助  ESC返回"
+	if a.settingsEditing {
+		footer = "输入新值后按 Enter 保存，ESC 取消编辑"
+	} else if a.statusText != "" {
+		footer = a.statusText + " · Tab切页 ESC返回"
+	}
+	a.renderFooter(c, footer)
+}
+
+func (a *App) renderSettingsHelpTab(c *render.Canvas) {
+	top := 39
+	lineH := a.font.LineHeight()
+	visible := (150 - top) / lineH
+	if visible < 1 {
+		visible = 1
+	}
+	maxOff := maxInt(0, len(helpLines)-visible)
+	if a.helpScroll > maxOff {
+		a.helpScroll = maxOff
+	}
+
+	for i := 0; i < visible && a.helpScroll+i < len(helpLines); i++ {
+		ln := helpLines[a.helpScroll+i]
+		y := top + i*lineH
+		col := ColText
+		if strings.HasPrefix(ln, "【") {
+			col = ColAccent
+		}
+		a.font.DrawText(c, image.Rect(6, y, 312, y+lineH), 6, y, a.font.Truncate(ln, 304), col)
+	}
+	c.DrawScrollbar(315, top, 148-top, len(helpLines), visible, a.helpScroll, ColScrollTrack, ColScrollThumb)
+	a.renderFooter(c, "上下(F/X)滚动  Tab切配置  F1/ESC返回")
+}
+
+func (a *App) renderTextInputBox(c *render.Canvas, x, y, w, h int, ti *input.TextInput, placeholder string, focused bool) {
+	c.FillRoundedRect(x, y, w, h, 2, ColInputBg)
+	border := ColBorder
+	if focused {
+		border = ColFocusBorder
+	}
+	c.DrawRect(x, y, w, h, border)
+
+	innerX := x + 4
+	innerW := w - 8
+	clip := image.Rect(innerX, y+1, innerX+innerW, y+h-1)
+	textY := y + maxInt(1, (h-a.font.LineHeight())/2)
+
+	val := ti.Value()
+	if val == "" {
+		if placeholder != "" {
+			a.font.DrawText(c, clip, innerX, textY, a.font.Truncate(placeholder, innerW), ColTextDim)
+		}
+		if focused {
+			c.FillRect(innerX, y+3, 2, h-6, ColAccent)
+		}
+		return
+	}
+
+	before := ti.BeforeCursor()
+	cursorX := a.font.MeasureWidth(before)
+	scrollX := 0
+	if cursorX > innerW-4 {
+		scrollX = cursorX - (innerW - 4)
+	}
+
+	a.font.DrawText(c, clip, innerX-scrollX, textY, val, ColText)
+	if focused {
+		cx := innerX + cursorX - scrollX
+		if cx >= innerX && cx < innerX+innerW {
+			c.FillRect(cx, y+3, 2, h-6, ColAccent)
+		}
+	}
+}
