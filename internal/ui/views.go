@@ -430,7 +430,7 @@ func (a *App) renderSettings(c *render.Canvas) {
 func (a *App) renderSettingsConfigTab(c *render.Canvas) {
 	top := 38
 	rowH := 18
-	visibleRows := 6
+	visibleRows := settingsVisibleRows
 
 	if a.settingsIdx < a.settingsScroll {
 		a.settingsScroll = a.settingsIdx
@@ -465,7 +465,7 @@ func (a *App) renderSettingsConfigTab(c *render.Canvas) {
 		} else {
 			val := item.display(a)
 			valCol := ColText
-			if sel && item.step != nil {
+			if sel && (item.step != nil || item.isToggle) {
 				val = "< " + val + " >"
 				valCol = ColAccent
 			} else if item.action != "" {
@@ -489,7 +489,11 @@ func (a *App) renderSettingsConfigTab(c *render.Canvas) {
 
 	footer := "上下选择  Enter编辑/执行  左右调数值  Tab帮助  ESC返回"
 	if a.settingsEditing {
-		footer = "输入新值后按 Enter 保存，ESC 取消编辑"
+		if a.statusText != "" && !a.statusError {
+			footer = a.statusText + " · Enter保存 ESC取消"
+		} else {
+			footer = "输入新值后按 Enter 保存，ESC 取消编辑"
+		}
 	} else if a.statusText != "" {
 		footer = a.statusText + " · Tab切页 ESC返回"
 	}
@@ -538,16 +542,23 @@ func (a *App) renderInstall(c *render.Canvas) {
 	c.FillRoundedRect(cardX, cardY, cardW, cardH, 2, ColCardBg)
 	c.DrawRect(cardX, cardY, cardW, cardH, ColBorder)
 
+	proxyLine := a.installProxySummary()
+	proxyCol := ColTextMuted
+	if a.cfg.HTTPProxyEnabled {
+		proxyCol = ColTeal
+	}
+
 	// 1. Installing in progress
 	if a.installMode {
 		stageText := formatInstallStage(a.installProgress.Stage)
-		a.font.DrawText(c, image.Rect(14, 30, 306, 48), 14, 31, a.font.Truncate(stageText, 290), ColAccent)
+		a.font.DrawText(c, image.Rect(14, 28, 306, 44), 14, 29, a.font.Truncate(stageText, 290), ColAccent)
 
 		srcLine := "源: " + a.cfg.OrcaReleaseBaseURL
-		a.font.DrawText(c, image.Rect(14, 49, 306, 65), 14, 50, a.font.Truncate(srcLine, 290), ColTextDim)
+		a.font.DrawText(c, image.Rect(14, 45, 306, 60), 14, 46, a.font.Truncate(srcLine, 290), ColTextDim)
+		a.font.DrawText(c, image.Rect(14, 61, 306, 76), 14, 62, a.font.Truncate(proxyLine, 290), proxyCol)
 
 		// Progress bar
-		barX, barY, barW, barH := 14, 70, 292, 14
+		barX, barY, barW, barH := 14, 80, 292, 14
 		c.FillRoundedRect(barX, barY, barW, barH, 2, ColInputBg)
 		c.DrawRect(barX, barY, barW, barH, ColBorder)
 
@@ -584,8 +595,8 @@ func (a *App) renderInstall(c *render.Canvas) {
 		} else if a.installProgress.Downloaded > 0 {
 			detail = fmt.Sprintf("已下载 %.1f MB", float64(a.installProgress.Downloaded)/(1024*1024))
 		}
-		a.font.DrawText(c, image.Rect(14, 90, 306, 108), 14, 91, a.font.Truncate(detail, 290), ColText)
-		a.font.DrawText(c, image.Rect(14, 118, 306, 136), 14, 119, "按 ESC 可随时取消并清理临时文件", ColTextMuted)
+		a.font.DrawText(c, image.Rect(14, 99, 306, 116), 14, 100, a.font.Truncate(detail, 290), ColText)
+		a.font.DrawText(c, image.Rect(14, 121, 306, 139), 14, 122, "按 ESC 可随时取消并清理临时文件", ColTextMuted)
 
 		a.renderFooter(c, "安装进行中  ESC取消并清理")
 		return
@@ -621,17 +632,24 @@ func (a *App) renderInstall(c *render.Canvas) {
 	// 3. Error or Cancelled retryable state
 	if a.installCancelled || a.installErr != "" {
 		if a.installCancelled {
-			a.font.DrawText(c, image.Rect(14, 30, 306, 48), 14, 31, "安装已取消，临时文件已清理", ColWarn)
-			a.font.DrawText(c, image.Rect(14, 52, 306, 70), 14, 53, "按 Enter 可重新下载安装，或按 7/S 更换镜像源", ColText)
+			a.font.DrawText(c, image.Rect(14, 28, 306, 44), 14, 29, "安装已取消，临时文件已清理", ColWarn)
+			a.font.DrawText(c, image.Rect(14, 48, 306, 65), 14, 49, "按 Enter 重新安装，或按 7/S 设置代理/镜像源", ColText)
 			srcLine := "当前源: " + a.cfg.OrcaReleaseBaseURL
-			a.font.DrawText(c, image.Rect(14, 74, 306, 92), 14, 75, a.font.Truncate(srcLine, 290), ColTextMuted)
+			a.font.DrawText(c, image.Rect(14, 68, 306, 85), 14, 69, a.font.Truncate(srcLine, 290), ColTextMuted)
+			a.font.DrawText(c, image.Rect(14, 88, 306, 106), 14, 89, a.font.Truncate(proxyLine, 290), proxyCol)
 		} else {
-			a.font.DrawText(c, image.Rect(14, 30, 306, 48), 14, 31, "托管 Orca CLI 安装失败", ColError)
+			a.font.DrawText(c, image.Rect(14, 28, 306, 44), 14, 29, "托管 Orca CLI 安装失败", ColError)
 			wrapped := a.font.WrapText(a.installErr, 290)
 			lineH := a.font.LineHeight()
+			errY := 45
 			for i := 0; i < len(wrapped) && i < 3; i++ {
-				a.font.DrawText(c, image.Rect(14, 49+i*lineH, 306, 49+(i+1)*lineH), 14, 49+i*lineH, wrapped[i], ColText)
+				if i > 0 && errY+lineH > 93 {
+					break
+				}
+				a.font.DrawText(c, image.Rect(14, errY, 306, minInt(93, errY+lineH)), 14, errY, wrapped[i], ColText)
+				errY += lineH
 			}
+			a.font.DrawText(c, image.Rect(14, 94, 306, 110), 14, 95, a.font.Truncate(proxyLine, 290), proxyCol)
 		}
 
 		c.FillRoundedRect(14, 114, 108, 22, 2, ColButtonBg)
@@ -639,12 +657,12 @@ func (a *App) renderInstall(c *render.Canvas) {
 		btnTxt := "重试安装"
 		tw := a.font.MeasureWidth(btnTxt)
 		a.font.DrawText(c, image.Rect(14, 114, 122, 136), 14+(108-tw)/2, 118, btnTxt, ColText)
-		a.font.DrawText(c, image.Rect(130, 116, 306, 136), 130, 118, "按 7/S 修改镜像源", ColTextMuted)
+		a.font.DrawText(c, image.Rect(130, 116, 306, 136), 130, 118, "按 7/S 设置代理/镜像源", ColTextMuted)
 
 		if a.installFromSettings {
-			a.renderFooter(c, "Enter重试  7/S镜像源  ESC返回设置")
+			a.renderFooter(c, "Enter重试 7/S设置代理/镜像源 ESC返回设置")
 		} else {
-			footer := "Enter重试  7/S镜像源  ESC(连按两次)退出"
+			footer := "Enter重试 7/S设置代理/镜像源 ESC(连按两次)退出"
 			if a.statusText != "" && strings.Contains(a.statusText, "ESC") {
 				footer = a.statusText
 			}
@@ -658,23 +676,24 @@ func (a *App) renderInstall(c *render.Canvas) {
 	if a.installFromSettings {
 		headline = "准备更新 / 重装托管 Orca CLI"
 	}
-	a.font.DrawText(c, image.Rect(14, 30, 306, 48), 14, 31, headline, ColText)
-	a.font.DrawText(c, image.Rect(14, 50, 306, 68), 14, 51, "将下载官方压缩包 (约 75 MB) 并校验 SHA-256", ColTextMuted)
+	a.font.DrawText(c, image.Rect(14, 28, 306, 44), 14, 29, headline, ColText)
+	a.font.DrawText(c, image.Rect(14, 45, 306, 61), 14, 46, "将下载官方压缩包 (约 75 MB) 并校验 SHA-256", ColTextMuted)
 	srcLine := "下载源: " + a.cfg.OrcaReleaseBaseURL
-	a.font.DrawText(c, image.Rect(14, 70, 306, 88), 14, 71, a.font.Truncate(srcLine, 290), ColTeal)
-	a.font.DrawText(c, image.Rect(14, 90, 306, 106), 14, 91, "安装至 ~/.local/share/cardputer-orca-bot/orca", ColTextDim)
+	a.font.DrawText(c, image.Rect(14, 62, 306, 78), 14, 63, a.font.Truncate(srcLine, 290), ColTeal)
+	a.font.DrawText(c, image.Rect(14, 79, 306, 95), 14, 80, a.font.Truncate(proxyLine, 290), proxyCol)
+	a.font.DrawText(c, image.Rect(14, 96, 306, 111), 14, 97, "安装至 ~/.local/share/cardputer-orca-bot/orca", ColTextDim)
 
 	c.FillRoundedRect(14, 114, 108, 22, 2, ColButtonBg)
 	c.DrawRect(14, 114, 108, 22, ColFocusBorder)
 	btnTxt := "开始安装"
 	tw := a.font.MeasureWidth(btnTxt)
 	a.font.DrawText(c, image.Rect(14, 114, 122, 136), 14+(108-tw)/2, 118, btnTxt, ColText)
-	a.font.DrawText(c, image.Rect(130, 116, 306, 136), 130, 118, "按 7/S 修改镜像源或路径", ColTextMuted)
+	a.font.DrawText(c, image.Rect(130, 116, 306, 136), 130, 118, "按 7/S 设置代理/镜像源", ColTextMuted)
 
 	if a.installFromSettings {
-		a.renderFooter(c, "Enter开始更新  7/S镜像源  ESC返回设置")
+		a.renderFooter(c, "Enter开始更新 7/S设置代理/镜像源 ESC返回设置")
 	} else {
-		footer := "Enter开始安装  7/S设置镜像源  ESC(连按两次)退出"
+		footer := "Enter开始安装 7/S设置代理/镜像源 ESC(连按两次)退出"
 		if a.statusText != "" && strings.Contains(a.statusText, "ESC") {
 			footer = a.statusText
 		}

@@ -1419,6 +1419,8 @@ func (a *App) startInstall(ctx context.Context, fromSettings bool) {
 
 	prov := a.provisioner
 	baseURL := a.cfg.OrcaReleaseBaseURL
+	proxyEnabled := a.cfg.HTTPProxyEnabled
+	proxyURL := a.cfg.HTTPProxy
 	defaultEnv := a.cfg.DefaultEnvironment
 
 	go func() {
@@ -1435,7 +1437,11 @@ func (a *App) startInstall(ctx context.Context, fromSettings bool) {
 			}
 		}
 
-		res, err := prov.Install(installCtx, orca.InstallOptions{ReleaseBaseURL: baseURL}, onProgress)
+		res, err := prov.Install(installCtx, orca.InstallOptions{
+			ReleaseBaseURL:   baseURL,
+			HTTPProxyEnabled: proxyEnabled,
+			HTTPProxy:        proxyURL,
+		}, onProgress)
 		if err != nil {
 			cancelled := errors.Is(err, context.Canceled) || installCtx.Err() != nil
 			a.resultsCh <- asyncResult{
@@ -1491,10 +1497,13 @@ func (a *App) handleInstallKey(ctx context.Context, k input.KeyEvent) {
 				a.statusError = false
 				a.view = ViewSettings
 				a.settingsTab = 0
-				a.dirty = true
+				a.settingsEditing = false
+				a.uninstallConfirm = false
+				a.focusSettingsKey("http_proxy_enabled")
 				return
 			}
 			a.toggleSettings(0)
+			a.focusSettingsKey("http_proxy_enabled")
 			return
 		case '8', 'h':
 			a.toggleSettings(1)
@@ -1639,14 +1648,75 @@ func (a *App) toggleSettings(tab int) {
 	a.dirty = true
 }
 
+const settingsVisibleRows = 6
+
 type settingItem struct {
-	key     string
-	label   string
-	display func(*App) string
-	editVal func(config.Config) string
-	apply   func(*config.Config, string) error
-	step    func(*config.Config, int)
-	action  string
+	key      string
+	label    string
+	display  func(*App) string
+	editVal  func(config.Config) string
+	apply    func(*config.Config, string) error
+	step     func(*config.Config, int)
+	isToggle bool
+	action   string
+}
+
+func settingsIndexByKey(key string) int {
+	for i, item := range settingsSchema {
+		if item.key == key {
+			return i
+		}
+	}
+	return 0
+}
+
+func (a *App) focusSettingsKey(key string) {
+	idx := settingsIndexByKey(key)
+	a.settingsIdx = idx
+	maxScroll := maxInt(0, len(settingsSchema)-settingsVisibleRows)
+	if idx < a.settingsScroll {
+		a.settingsScroll = idx
+	} else if idx >= a.settingsScroll+settingsVisibleRows {
+		a.settingsScroll = minInt(maxScroll, maxInt(0, idx-1))
+	}
+	if a.settingsScroll > maxScroll {
+		a.settingsScroll = maxScroll
+	}
+	if a.settingsScroll < 0 {
+		a.settingsScroll = 0
+	}
+	a.dirty = true
+}
+
+func (a *App) installProxySummary() string {
+	if a.cfg.HTTPProxyEnabled && strings.TrimSpace(a.cfg.HTTPProxy) != "" {
+		return "代理: " + config.MaskProxyURL(a.cfg.HTTPProxy)
+	}
+	return "代理: 关"
+}
+
+func (a *App) toggleHTTPProxy() {
+	if a.cfg.HTTPProxyEnabled {
+		a.cfg.HTTPProxyEnabled = false
+		a.saveConfig()
+		return
+	}
+	raw := strings.TrimSpace(a.cfg.HTTPProxy)
+	if raw == "" {
+		a.focusSettingsKey("http_proxy")
+		a.settingsInput.SetValue("")
+		a.settingsEditing = true
+		a.setStatus("请先设置代理地址")
+		return
+	}
+	normalized, err := config.NormalizeHTTPProxy(raw)
+	if err != nil {
+		a.setError(err.Error())
+		return
+	}
+	a.cfg.HTTPProxy = normalized
+	a.cfg.HTTPProxyEnabled = true
+	a.saveConfig()
 }
 
 var settingsSchema = []settingItem{
@@ -1720,6 +1790,39 @@ var settingsSchema = []settingItem{
 		},
 	},
 	{
+		key:   "http_proxy_enabled",
+		label: "HTTP 代理",
+		display: func(a *App) string {
+			if a.cfg.HTTPProxyEnabled {
+				return "开"
+			}
+			return "关"
+		},
+		isToggle: true,
+	},
+	{
+		key:   "http_proxy",
+		label: "代理地址",
+		display: func(a *App) string {
+			if strings.TrimSpace(a.cfg.HTTPProxy) == "" {
+				return "(未设置)"
+			}
+			return config.MaskProxyURL(a.cfg.HTTPProxy)
+		},
+		editVal: func(c config.Config) string { return c.HTTPProxy },
+		apply: func(c *config.Config, v string) error {
+			normalized, err := config.NormalizeHTTPProxy(v)
+			if err != nil {
+				return err
+			}
+			c.HTTPProxy = normalized
+			if normalized == "" {
+				c.HTTPProxyEnabled = false
+			}
+			return nil
+		},
+	},
+	{
 		key:   "update_managed",
 		label: "更新托管 CLI",
 		display: func(a *App) string {
@@ -1776,12 +1879,28 @@ func (a *App) handleSettingsKey(ctx context.Context, k input.KeyEvent) {
 		case input.KeyEnter:
 			item := settingsSchema[a.settingsIdx]
 			if item.apply != nil {
-				_ = item.apply(&a.cfg, a.settingsInput.Value())
+				wasProxyEnabled := a.cfg.HTTPProxyEnabled
+				nextCfg := a.cfg
+				if err := item.apply(&nextCfg, a.settingsInput.Value()); err != nil {
+					a.settingsEditing = false
+					a.setError(err.Error())
+					return
+				}
+				a.cfg = nextCfg
+				a.settingsEditing = false
+				if item.key == "http_proxy" && wasProxyEnabled && a.cfg.HTTPProxy == "" {
+					a.cfg.HTTPProxyEnabled = false
+					if a.saveConfig() {
+						a.setStatus("已清空代理地址并关闭代理")
+					}
+					return
+				}
 				a.saveConfig()
 				if item.key == "orca_bin" && a.provisioner != nil {
 					a.explicitBin = false
 					a.startReprobe(ctx)
 				}
+				return
 			}
 			a.settingsEditing = false
 			a.dirty = true
@@ -1847,7 +1966,9 @@ func (a *App) handleSettingsKey(ctx context.Context, k input.KeyEvent) {
 		}
 	case input.KeyLeft:
 		item := settingsSchema[a.settingsIdx]
-		if item.step != nil {
+		if item.isToggle {
+			a.handleSettingsToggle(item.key)
+		} else if item.step != nil {
 			item.step(&a.cfg, -1)
 			a.saveConfig()
 		} else {
@@ -1856,7 +1977,9 @@ func (a *App) handleSettingsKey(ctx context.Context, k input.KeyEvent) {
 		}
 	case input.KeyRight:
 		item := settingsSchema[a.settingsIdx]
-		if item.step != nil {
+		if item.isToggle {
+			a.handleSettingsToggle(item.key)
+		} else if item.step != nil {
 			item.step(&a.cfg, 1)
 			a.saveConfig()
 		} else {
@@ -1867,6 +1990,10 @@ func (a *App) handleSettingsKey(ctx context.Context, k input.KeyEvent) {
 		item := settingsSchema[a.settingsIdx]
 		if item.action != "" {
 			a.handleSettingsAction(ctx, item.action)
+			return
+		}
+		if item.isToggle {
+			a.handleSettingsToggle(item.key)
 			return
 		}
 		if item.step != nil {
@@ -1881,8 +2008,17 @@ func (a *App) handleSettingsKey(ctx context.Context, k input.KeyEvent) {
 			}
 			a.settingsInput.SetValue(cur)
 			a.settingsEditing = true
+			a.statusError = false
+			a.statusText = ""
 			a.dirty = true
 		}
+	}
+}
+
+func (a *App) handleSettingsToggle(key string) {
+	switch key {
+	case "http_proxy_enabled":
+		a.toggleHTTPProxy()
 	}
 }
 
@@ -1912,18 +2048,19 @@ func (a *App) handleSettingsAction(ctx context.Context, action string) {
 	}
 }
 
-func (a *App) saveConfig() {
+func (a *App) saveConfig() bool {
 	a.cfg.Normalize()
 	if a.cfgPath != "" {
 		if err := config.Save(a.cfgPath, a.cfg); err != nil {
 			a.setError("保存配置失败: " + err.Error())
-			return
+			return false
 		}
 	}
 	if a.onReloadFn != nil {
 		a.onReloadFn(a.cfg)
 	}
 	a.setStatus("配置已保存")
+	return true
 }
 
 func (a *App) setStatus(msg string) {

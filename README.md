@@ -62,6 +62,8 @@ go run ./cmd/cardputer-orca-bot --demo --scale 3
 go run ./cmd/cardputer-orca-bot --scale 3
 # 或指定默认进入某个已配对节点
 go run ./cmd/cardputer-orca-bot --env easepi-ubuntu2 --scale 3
+# 或通过命令行临时启用全局 HTTP 代理（自动规范化 host:port）
+go run ./cmd/cardputer-orca-bot --http-proxy 127.0.0.1:7890 --scale 3
 ```
 
 ### 3. 导出 320×170 Store 截图
@@ -77,7 +79,11 @@ go run ./cmd/cardputer-orca-bot --render-screenshots assets/screenshots
 CardputerZero App 启动时会自动按优先级探测本机 `Orca CLI`（显式 `--orca-bin` / 自定义路径 → 全局 `orca-ide` → 应用私有托管副本）。若设备尚未安装 `Orca CLI`，应用会直接进入 320×170 安装引导页：
 
 - 按 `Enter` 确认后，应用将以非 root 权限在纯 Go 内下载官方 `orca-server-linux-arm64.tar.gz`（约 75 MB）、校验 `orca-server-sha256sums.txt`、解压并执行 `--version` 烟雾测试，随后原子激活至 `~/.local/share/cardputer-orca-bot/orca/`（不运行本地 Orca 后台服务，下载过程中可随时按 `ESC` 取消）。
-- 如网络访问 GitHub Releases 较慢，可在安装页或设置页按 `7`/`S` 修改 **下载镜像源**（`config.json` 中的 `orca_release_base_url`），同时支持标准 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量。
+- 如网络访问 GitHub Releases 或远程 Orca 节点受限，可在安装页或设置页按 `7`/`S` 配置 **HTTP 代理**（开关 `http_proxy_enabled` 与代理地址 `http_proxy`）或 **下载镜像源**（`orca_release_base_url`）：
+  - **HTTP 代理** 支持 `http://`、`https://`、带认证信息的代理地址以及简写 `host:port`（自动补全为 `http://host:port`），密码在界面与错误提示中自动脱敏显示。
+  - 开启后无需重启，立即同时应用于 `Managed Orca CLI` 下载与 `Orca CLI` 子进程调用，并自动绕过本机回环地址（`localhost,127.0.0.1,::1`）；关闭时继承系统 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量。
+  - 也可在启动命令行传入 `--http-proxy <address>` 为当前会话启用代理（地址非法时直接报错退出）。
+  - 持久化配置位于 `$HOME/.config/cardputer-orca-bot/config.json`（字段 `http_proxy_enabled`、`http_proxy`、`orca_release_base_url`）。
 - 安装完成后若尚未配对远程主机，将自动跳转至配对页面；之后也可随时在 **设置 → 更新托管 CLI / 卸载托管 CLI** 中执行原子更新（失败自动回滚）或安全卸载（仅删除应用私有目录、保留远程主机配对数据，并自动重新探测全局 `orca-ide`）。
 
 ### 方式二：手动安装全局 `orca-ide` 并配对

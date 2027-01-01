@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -18,19 +19,68 @@ import (
 
 const appVersion = "0.1.0"
 
+type startupFlagOptions struct {
+	OrcaBin     string
+	Env         string
+	Font        string
+	Scale       int
+	FBDevice    string
+	InputMode   string
+	InputDevice string
+	HTTPProxy   string
+}
+
+func applyStartupFlags(cfg *config.Config, opts startupFlagOptions) error {
+	if opts.OrcaBin != "" {
+		cfg.OrcaBin = opts.OrcaBin
+	}
+	if opts.Env != "" {
+		cfg.DefaultEnvironment = opts.Env
+	}
+	if opts.Font != "" {
+		cfg.FontPath = opts.Font
+	}
+	if opts.Scale > 0 {
+		cfg.PreviewScale = opts.Scale
+	}
+	if opts.FBDevice != "" {
+		cfg.FBDevice = opts.FBDevice
+	}
+	if opts.InputMode != "" {
+		cfg.InputMode = opts.InputMode
+	}
+	if opts.InputDevice != "" {
+		cfg.InputDevice = opts.InputDevice
+	}
+	if opts.HTTPProxy != "" {
+		if strings.TrimSpace(opts.HTTPProxy) == "" {
+			return fmt.Errorf("invalid --http-proxy: address must not be empty")
+		}
+		normalized, err := config.NormalizeHTTPProxy(opts.HTTPProxy)
+		if err != nil {
+			return fmt.Errorf("invalid --http-proxy: %w", err)
+		}
+		cfg.HTTPProxy = normalized
+		cfg.HTTPProxyEnabled = true
+	}
+	cfg.Normalize()
+	return nil
+}
+
 func main() {
 	var (
-		demoMode    = flag.Bool("demo", false, "run with built-in offline demo bots and chats")
-		scaleFlag   = flag.Int("scale", 0, "Windows preview integer scale factor (1-6, 0 uses config)")
-		envFlag     = flag.String("env", "", "startup Orca environment selector (e.g. local, easepi-ubuntu2)")
-		orcaBinFlag = flag.String("orca-bin", "", "override path to orca CLI binary")
-		fontFlag    = flag.String("font", "", "override TTF/OTF/TTC font path")
-		fbDevFlag   = flag.String("fbdev", "", "override Linux framebuffer device (e.g. /dev/fb0)")
-		inputFlag   = flag.String("input", "", "Linux input mode: auto, evdev, tty")
-		inputDev    = flag.String("input-dev", "", "override Linux evdev device path (e.g. /dev/input/event3)")
-		configFlag  = flag.String("config", "", "override config.json path")
-		shotsDir    = flag.String("render-screenshots", "", "export 320x170 PNG screenshots into directory and exit")
-		showVersion = flag.Bool("version", false, "print version and exit")
+		demoMode      = flag.Bool("demo", false, "run with built-in offline demo bots and chats")
+		scaleFlag     = flag.Int("scale", 0, "Windows preview integer scale factor (1-6, 0 uses config)")
+		envFlag       = flag.String("env", "", "startup Orca environment selector (e.g. local, easepi-ubuntu2)")
+		orcaBinFlag   = flag.String("orca-bin", "", "override path to orca CLI binary")
+		httpProxyFlag = flag.String("http-proxy", "", "override HTTP/HTTPS proxy URL and enable proxy for this session (e.g. 127.0.0.1:7890)")
+		fontFlag      = flag.String("font", "", "override TTF/OTF/TTC font path")
+		fbDevFlag     = flag.String("fbdev", "", "override Linux framebuffer device (e.g. /dev/fb0)")
+		inputFlag     = flag.String("input", "", "Linux input mode: auto, evdev, tty")
+		inputDev      = flag.String("input-dev", "", "override Linux evdev device path (e.g. /dev/input/event3)")
+		configFlag    = flag.String("config", "", "override config.json path")
+		shotsDir      = flag.String("render-screenshots", "", "export 320x170 PNG screenshots into directory and exit")
+		showVersion   = flag.Bool("version", false, "print version and exit")
 	)
 	flag.Parse()
 
@@ -70,43 +120,39 @@ func main() {
 		}
 	}
 
-	if *orcaBinFlag != "" {
-		cfg.OrcaBin = *orcaBinFlag
+	if err := applyStartupFlags(&cfg, startupFlagOptions{
+		OrcaBin:     *orcaBinFlag,
+		Env:         *envFlag,
+		Font:        *fontFlag,
+		Scale:       *scaleFlag,
+		FBDevice:    *fbDevFlag,
+		InputMode:   *inputFlag,
+		InputDevice: *inputDev,
+		HTTPProxy:   *httpProxyFlag,
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
 	}
-	if *envFlag != "" {
-		cfg.DefaultEnvironment = *envFlag
-	}
-	if *fontFlag != "" {
-		cfg.FontPath = *fontFlag
-	}
-	if *scaleFlag > 0 {
-		cfg.PreviewScale = *scaleFlag
-	}
-	if *fbDevFlag != "" {
-		cfg.FBDevice = *fbDevFlag
-	}
-	if *inputFlag != "" {
-		cfg.InputMode = *inputFlag
-	}
-	if *inputDev != "" {
-		cfg.InputDevice = *inputDev
-	}
-	cfg.Normalize()
 
 	font := render.LoadFont(cfg.FontPath, cfg.FontSize)
 	defer font.Close()
 
 	var (
-		svc  orca.Service
-		cli  *orca.Client
-		prov orca.Provisioner
+		svc    orca.Service
+		cli    *orca.Client
+		prov   orca.Provisioner
+		runner *orca.ExecRunner
 	)
 	if *demoMode {
 		svc = orca.NewDemoClient(350 * time.Millisecond)
 	} else {
-		cli = orca.NewUnboundClient(orca.ExecRunner{})
+		runner = orca.NewExecRunner()
+		runner.SetProxy(cfg.HTTPProxyEnabled, cfg.HTTPProxy)
+		cli = orca.NewUnboundClient(runner)
 		svc = cli
-		prov = orca.NewDefaultProvisioner()
+		defaultProv := orca.NewDefaultProvisioner()
+		defaultProv.Runner = runner
+		prov = defaultProv
 	}
 
 	backend, err := platform.NewBackend(platform.Options{
@@ -130,6 +176,9 @@ func main() {
 		app.SetProvisioner(prov, *orcaBinFlag != "", cli.SetBin)
 	}
 	app.SetConfigChangeCallback(func(updated config.Config) {
+		if runner != nil {
+			runner.SetProxy(updated.HTTPProxyEnabled, updated.HTTPProxy)
+		}
 		newFont := render.LoadFont(updated.FontPath, updated.FontSize)
 		app.SetFont(newFont)
 	})
