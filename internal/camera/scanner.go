@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,11 @@ const (
 	DefaultCaptureWidth  = 640
 	DefaultCaptureHeight = 480
 	DefaultFramerate     = 15
+
+	// DefaultCaptureRotation compensates for CardputerZero's IMX219 CSI sensor
+	// being mounted 180 degrees rotated (inverted both vertically and horizontally)
+	// relative to the 320x170 display.
+	DefaultCaptureRotation = 180
 
 	// DefaultPreviewWidth and DefaultPreviewHeight match the ViewScanQR viewport
 	// on CardputerZero's 320x170 display (y=19..151).
@@ -448,6 +454,21 @@ func (u *unavailableScanner) Available() (bool, string) {
 
 func (u *unavailableScanner) Start(_ context.Context) (<-chan ScanEvent, error) {
 	return nil, errors.New(u.reason)
+}
+
+// rpicamVidArgs builds the CLI flags passed to `rpicam-vid` for YUV420 streaming
+// on CardputerZero, including the 180-degree hardware sensor rotation.
+func rpicamVidArgs() []string {
+	return []string{
+		"--nopreview",
+		"--timeout", "0",
+		"--codec", "yuv420",
+		"--width", strconv.Itoa(DefaultCaptureWidth),
+		"--height", strconv.Itoa(DefaultCaptureHeight),
+		"--framerate", strconv.Itoa(DefaultFramerate),
+		"--rotation", strconv.Itoa(DefaultCaptureRotation),
+		"-o", "-",
+	}
 }
 
 // parseRpicamListCameras parses `rpicam-hello --list-cameras` / `rpicam-vid --list-cameras`

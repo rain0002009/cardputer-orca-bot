@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -120,15 +119,7 @@ func (r *RpicamScanner) openRpicamStream(_ context.Context) (io.ReadCloser, erro
 		return nil, errors.New("未检测到 rpicam-vid，无法使用摄像头扫码")
 	}
 
-	args := []string{
-		"--nopreview",
-		"--timeout", "0",
-		"--codec", "yuv420",
-		"--width", strconv.Itoa(DefaultCaptureWidth),
-		"--height", strconv.Itoa(DefaultCaptureHeight),
-		"--framerate", strconv.Itoa(DefaultFramerate),
-		"-o", "-",
-	}
+	args := rpicamVidArgs()
 
 	pr, pw, err := os.Pipe()
 	if err != nil {

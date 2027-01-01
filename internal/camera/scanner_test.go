@@ -801,6 +801,28 @@ func TestParseRpicamListCameras(t *testing.T) {
 	}
 }
 
+func TestRpicamVidArgs_Rotates180ForCardputerZero(t *testing.T) {
+	got := rpicamVidArgs()
+	want := []string{
+		"--nopreview",
+		"--timeout", "0",
+		"--codec", "yuv420",
+		"--width", "640",
+		"--height", "480",
+		"--framerate", "15",
+		"--rotation", "180",
+		"-o", "-",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("rpicamVidArgs() = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("rpicamVidArgs()[%d] = %q, want %q (full=%v)", i, got[i], want[i], got)
+		}
+	}
+}
+
 type trackingReadCloser struct {
 	io.ReadCloser
 	onClose func()
