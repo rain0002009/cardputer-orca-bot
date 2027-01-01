@@ -199,22 +199,32 @@ func (f *fakeProvisioner) Uninstall(ctx context.Context) error {
 type fakeService struct {
 	mu       sync.Mutex
 	envs     []orca.Environment
+	envErr   error
 	botsByEn map[string][]orca.Bot
 	chats    map[string][]orca.Chat
 	botErrEn map[string]error
+	calls    int
+}
+
+func (s *fakeService) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
 }
 
 func (s *fakeService) ListEnvironments(ctx context.Context) ([]orca.Environment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.calls++
 	out := make([]orca.Environment, len(s.envs))
 	copy(out, s.envs)
-	return out, nil
+	return out, s.envErr
 }
 
 func (s *fakeService) AddEnvironment(ctx context.Context, name, pairingCode string) (*orca.Environment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.calls++
 	env := orca.Environment{ID: name, Name: name, HostPlatform: "linux"}
 	s.envs = append(s.envs, env)
 	return &env, nil
@@ -223,6 +233,7 @@ func (s *fakeService) AddEnvironment(ctx context.Context, name, pairingCode stri
 func (s *fakeService) ListBots(ctx context.Context, env string) ([]orca.Bot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.calls++
 	if err := s.botErrEn[env]; err != nil {
 		return nil, err
 	}
@@ -232,18 +243,28 @@ func (s *fakeService) ListBots(ctx context.Context, env string) ([]orca.Bot, err
 func (s *fakeService) ListChats(ctx context.Context, env, botName string) ([]orca.Chat, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.calls++
 	return append([]orca.Chat(nil), s.chats[env+"/"+botName]...), nil
 }
 
 func (s *fakeService) ReadMessages(ctx context.Context, env, sessionID string, limit int) (*orca.Transcript, error) {
+	s.mu.Lock()
+	s.calls++
+	s.mu.Unlock()
 	return &orca.Transcript{SessionID: sessionID}, nil
 }
 
 func (s *fakeService) SendMessage(ctx context.Context, env, sessionID, text string) (*orca.SendResult, error) {
+	s.mu.Lock()
+	s.calls++
+	s.mu.Unlock()
 	return &orca.SendResult{RequestID: "req-1", Accepted: true}, nil
 }
 
 func (s *fakeService) WaitRequest(ctx context.Context, env, requestID string, timeoutSec int) (*orca.WaitResult, error) {
+	s.mu.Lock()
+	s.calls++
+	s.mu.Unlock()
 	return &orca.WaitResult{Status: "done"}, nil
 }
 
@@ -1030,5 +1051,366 @@ func TestRenderInstallAndSettingsOverlaysSmoke(t *testing.T) {
 
 	if canvas.Bounds().Dx() != 320 || canvas.Bounds().Dy() != 170 {
 		t.Fatalf("unexpected canvas bounds: %v", canvas.Bounds())
+	}
+}
+
+func TestPreResolutionActionGatingPreventsServiceCalls(t *testing.T) {
+	ctx := context.Background()
+	font := render.NewBuiltinFont()
+	svc := &fakeService{
+		envs: []orca.Environment{
+			{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true},
+			{ID: "r1", Name: "remote-1", HostPlatform: "linux"},
+		},
+	}
+
+	releaseResolve := make(chan struct{})
+	prov := &fakeProvisioner{
+		resolveFn: func(ctx context.Context, configuredBin string, explicitOverride bool) (orca.Resolution, error) {
+			<-releaseResolve
+			return orca.Resolution{
+				Source:         orca.SourceNone,
+				CanAutoInstall: true,
+			}, nil
+		},
+	}
+
+	app := NewApp(svc, config.Default(), "", font)
+	app.SetProvisioner(prov, false, nil)
+	app.StartInitialLoad(ctx)
+
+	// Before resolution finishes, pressing 6, r, F5, 5, p, 4, Enter MUST NOT call Service.
+	for _, ev := range []input.Event{
+		runeEvent('6'),
+		runeEvent('r'),
+		keyEvent(input.KeyF5),
+		runeEvent('5'),
+		runeEvent('p'),
+		runeEvent('4'),
+		keyEvent(input.KeyEnter),
+	} {
+		app.HandleEvent(ctx, ev)
+	}
+	// Give any erroneously spawned goroutines a chance to run.
+	time.Sleep(30 * time.Millisecond)
+	if calls := svc.callCount(); calls != 0 {
+		t.Fatalf("expected 0 Service calls before resolution completes, got %d", calls)
+	}
+	if app.View() != ViewHome {
+		t.Fatalf("expected to stay on ViewHome while resolving, got %v", app.View())
+	}
+
+	close(releaseResolve)
+	waitAsyncKind(t, app, "resolve_missing")
+	if app.View() != ViewInstall {
+		t.Fatalf("expected ViewInstall after SourceNone resolution, got %v", app.View())
+	}
+	if calls := svc.callCount(); calls != 0 {
+		t.Fatalf("expected 0 Service calls on SourceNone, got %d", calls)
+	}
+}
+
+func TestStaleResolveGenDroppedAndClientBinStaysSynced(t *testing.T) {
+	ctx := context.Background()
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	font := render.NewBuiltinFont()
+	svc := &fakeService{
+		envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}},
+	}
+
+	gen1Entered := make(chan struct{})
+	gen1Release := make(chan struct{})
+	var (
+		mu       sync.Mutex
+		boundBin string
+	)
+
+	prov := &fakeProvisioner{
+		resolveFn: func(ctx context.Context, configuredBin string, explicitOverride bool) (orca.Resolution, error) {
+			if configuredBin == "" {
+				// Gen 1 (initial load): block until released (deliberately ignoring ctx.Done to test stale gen drop).
+				close(gen1Entered)
+				<-gen1Release
+				return orca.Resolution{
+					Source:         orca.SourceGlobal,
+					BinPath:        "/stale/global/orca-ide",
+					Version:        "stale-0.1",
+					CanAutoInstall: true,
+				}, nil
+			}
+			// Gen 2 (Settings reprobe): fast custom binary.
+			return orca.Resolution{
+				Source:         orca.SourceCustom,
+				BinPath:        configuredBin,
+				Version:        "custom-2.0",
+				CanAutoInstall: true,
+			}, nil
+		},
+	}
+
+	app := NewApp(svc, config.Default(), cfgPath, font)
+	app.SetProvisioner(prov, false, func(b string) {
+		mu.Lock()
+		boundBin = b
+		mu.Unlock()
+	})
+
+	// Start gen 1 initial load.
+	app.StartInitialLoad(ctx)
+	<-gen1Entered
+
+	// User opens Settings and sets custom orca_bin -> starts gen 2 reprobe.
+	app.HandleEvent(ctx, runeEvent('7'))
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	app.settingsInput.SetValue("/custom/bin/orca-ide")
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	waitAsyncKind(t, app, "reprobe_done")
+
+	// Release gen 1 and also inject a synthetic stale gen 1 result directly into HandleAsyncResult.
+	close(gen1Release)
+	app.HandleAsyncResult(asyncResult{
+		kind:          "init",
+		gen:           1,
+		resolution:    orca.Resolution{Source: orca.SourceGlobal, BinPath: "/stale/global/orca-ide", Version: "stale-0.1"},
+		hasResolution: true,
+	})
+	app.HandleAsyncResult(asyncResult{
+		kind:          "resolve_missing",
+		gen:           1,
+		resolution:    orca.Resolution{Source: orca.SourceNone, CanAutoInstall: true},
+		hasResolution: true,
+	})
+
+	if app.Resolution().BinPath != "/custom/bin/orca-ide" || app.Resolution().Source != orca.SourceCustom {
+		t.Fatalf("stale gen overwrote resolution: %+v", app.Resolution())
+	}
+	mu.Lock()
+	gotBound := boundBin
+	mu.Unlock()
+	if gotBound != "/custom/bin/orca-ide" {
+		t.Fatalf("boundBin = %q, want /custom/bin/orca-ide", gotBound)
+	}
+	if app.View() != ViewSettings {
+		t.Fatalf("stale resolve_missing hijacked view: got %v, want ViewSettings", app.View())
+	}
+}
+
+func TestReprobeAndUninstallSurfaceLoadAndResolveErrors(t *testing.T) {
+	ctx := context.Background()
+	font := render.NewBuiltinFont()
+
+	t.Run("reprobe surfaces loadErr", func(t *testing.T) {
+		svc := &fakeService{
+			envs:   []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}},
+			envErr: errors.New("daemon unreachable"),
+		}
+		prov := &fakeProvisioner{
+			resolveFn: func(ctx context.Context, configuredBin string, explicitOverride bool) (orca.Resolution, error) {
+				return orca.Resolution{
+					Source:         orca.SourceCustom,
+					BinPath:        "/custom/orca-ide",
+					Version:        "1.4.329",
+					CanAutoInstall: true,
+				}, nil
+			},
+		}
+
+		app := NewApp(svc, config.Default(), "", font)
+		app.SetProvisioner(prov, false, nil)
+		app.HandleEvent(ctx, runeEvent('7'))
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		app.settingsInput.SetValue("/custom/orca-ide")
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		waitAsyncKind(t, app, "reprobe_done")
+
+		if !app.statusError || !strings.Contains(app.statusText, "daemon unreachable") {
+			t.Fatalf("expected reprobe loadErr to be surfaced, got statusError=%v statusText=%q", app.statusError, app.statusText)
+		}
+	})
+
+	t.Run("reprobe with invalid custom orca_bin surfaces failure and unbinds client", func(t *testing.T) {
+		svc := &fakeService{
+			envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}},
+		}
+		bound := "/usr/local/bin/orca-ide"
+		prov := &fakeProvisioner{
+			resolveFn: func(ctx context.Context, configuredBin string, explicitOverride bool) (orca.Resolution, error) {
+				if configuredBin == "" {
+					return orca.Resolution{Source: orca.SourceGlobal, BinPath: "/usr/local/bin/orca-ide", CanAutoInstall: true}, nil
+				}
+				return orca.Resolution{Source: orca.SourceNone, CanAutoInstall: true}, errors.New("configured Orca CLI not found on PATH")
+			},
+		}
+
+		app := NewApp(svc, config.Default(), "", font)
+		app.SetProvisioner(prov, false, func(b string) { bound = b })
+		app.StartInitialLoad(ctx)
+		waitAsyncKind(t, app, "init")
+
+		app.HandleEvent(ctx, runeEvent('7'))
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		app.settingsInput.SetValue("typo-nonexistent-orca")
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		waitAsyncKind(t, app, "reprobe_done")
+
+		if !app.statusError || !strings.Contains(app.statusText, "探测失败") {
+			t.Fatalf("expected reprobe error status, got statusError=%v statusText=%q", app.statusError, app.statusText)
+		}
+		if strings.Contains(app.statusText, "已切换 Orca CLI") {
+			t.Fatalf("must not claim switch succeeded on invalid orca_bin: %q", app.statusText)
+		}
+		if app.Resolution().Source != orca.SourceNone || bound != "" {
+			t.Fatalf("expected SourceNone and unbound client, got res=%+v bound=%q", app.Resolution(), bound)
+		}
+	})
+
+	t.Run("uninstall surfaces post-uninstall resolveErr", func(t *testing.T) {
+		managedBin := filepath.Join(t.TempDir(), "orca", "current", "bin", "orca-ide")
+		svc := &fakeService{
+			envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}},
+		}
+		uninstalled := false
+		prov := &fakeProvisioner{
+			resolveFn: func(ctx context.Context, configuredBin string, explicitOverride bool) (orca.Resolution, error) {
+				if !uninstalled {
+					return orca.Resolution{
+						Source:           orca.SourceManaged,
+						BinPath:          managedBin,
+						ManagedPath:      managedBin,
+						ManagedInstalled: true,
+						CanAutoInstall:   true,
+					}, nil
+				}
+				return orca.Resolution{
+					Source:           orca.SourceNone,
+					ManagedPath:      managedBin,
+					ManagedInstalled: false,
+					CanAutoInstall:   true,
+				}, errors.New("custom binary broken after uninstall")
+			},
+			uninstallFn: func(ctx context.Context) error {
+				uninstalled = true
+				return nil
+			},
+		}
+
+		app := NewApp(svc, config.Default(), "", font)
+		app.SetProvisioner(prov, false, nil)
+		app.StartInitialLoad(ctx)
+		waitAsyncKind(t, app, "init")
+
+		app.HandleEvent(ctx, runeEvent('7'))
+		for i := 0; i < 8; i++ {
+			app.HandleEvent(ctx, keyEvent(input.KeyDown))
+		}
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		waitAsyncKind(t, app, "uninstall_done")
+
+		if !app.statusError || !strings.Contains(app.statusText, "custom binary broken after uninstall") {
+			t.Fatalf("expected post-uninstall resolveErr to be surfaced, got statusError=%v statusText=%q", app.statusError, app.statusText)
+		}
+		if app.View() != ViewInstall || !strings.Contains(app.installErr, "custom binary broken after uninstall") {
+			t.Fatalf("expected ViewInstall with installErr, got view=%v installErr=%q", app.View(), app.installErr)
+		}
+	})
+
+	t.Run("uninstall surfaces post-uninstall loadErr", func(t *testing.T) {
+		managedBin := filepath.Join(t.TempDir(), "orca", "current", "bin", "orca-ide")
+		svc := &fakeService{
+			envs: []orca.Environment{
+				{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true},
+				{ID: "r1", Name: "prod", HostPlatform: "linux"},
+			},
+		}
+		uninstalled := false
+		prov := &fakeProvisioner{
+			resolveFn: func(ctx context.Context, configuredBin string, explicitOverride bool) (orca.Resolution, error) {
+				if !uninstalled {
+					return orca.Resolution{
+						Source:           orca.SourceManaged,
+						BinPath:          managedBin,
+						ManagedPath:      managedBin,
+						ManagedInstalled: true,
+						CanAutoInstall:   true,
+					}, nil
+				}
+				return orca.Resolution{
+					Source:           orca.SourceGlobal,
+					BinPath:          "/usr/local/bin/orca-ide",
+					ManagedPath:      managedBin,
+					ManagedInstalled: false,
+					CanAutoInstall:   true,
+				}, nil
+			},
+			uninstallFn: func(ctx context.Context) error {
+				uninstalled = true
+				svc.mu.Lock()
+				svc.envErr = errors.New("env list failed")
+				svc.mu.Unlock()
+				return nil
+			},
+		}
+
+		app := NewApp(svc, config.Default(), "", font)
+		app.SetProvisioner(prov, false, nil)
+		app.StartInitialLoad(ctx)
+		waitAsyncKind(t, app, "init")
+
+		app.HandleEvent(ctx, runeEvent('7'))
+		for i := 0; i < 8; i++ {
+			app.HandleEvent(ctx, keyEvent(input.KeyDown))
+		}
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		waitAsyncKind(t, app, "uninstall_done")
+
+		if !app.statusError || !strings.Contains(app.statusText, "env list failed") {
+			t.Fatalf("expected post-uninstall loadErr to be surfaced, got statusError=%v statusText=%q", app.statusError, app.statusText)
+		}
+	})
+}
+
+func TestActiveLocalRuntimeWithZeroBotsStaysOnLocal(t *testing.T) {
+	ctx := context.Background()
+	cfg := config.Default() // DefaultEnvironment == "local"
+	font := render.NewBuiltinFont()
+
+	svc := &fakeService{
+		envs: []orca.Environment{
+			{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true},
+			{ID: "r1", Name: "remote-pi", HostPlatform: "linux"},
+		},
+		// local has NO error (active local runtime) and 0 bots.
+		botsByEn: map[string][]orca.Bot{
+			"local":     {},
+			"remote-pi": {{Name: "dev-bot", Agent: "codex"}},
+		},
+		chats: map[string][]orca.Chat{
+			"remote-pi/dev-bot": {{ID: "chat-1", Title: "Main", Home: true}},
+		},
+	}
+
+	prov := &fakeProvisioner{
+		resolveFn: func(ctx context.Context, configuredBin string, explicitOverride bool) (orca.Resolution, error) {
+			return orca.Resolution{
+				Source:         orca.SourceGlobal,
+				BinPath:        "/usr/local/bin/orca-ide",
+				Version:        "orca-ide 1.4.329",
+				CanAutoInstall: true,
+			}, nil
+		},
+	}
+
+	app := NewApp(svc, cfg, "", font)
+	app.SetProvisioner(prov, false, nil)
+	app.StartInitialLoad(ctx)
+	waitAsyncKind(t, app, "init")
+
+	if app.CurrentEnv() != "local" {
+		t.Fatalf("CurrentEnv = %q, want local when local runtime is healthy with 0 bots", app.CurrentEnv())
+	}
+	if len(app.items) != 0 || app.statusError {
+		t.Fatalf("expected 0 items without error on healthy local env, got items=%d statusError=%v status=%q", len(app.items), app.statusError, app.statusText)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -43,6 +44,7 @@ type ChatListItem struct {
 
 type asyncResult struct {
 	kind          string
+	gen           uint64
 	envs          []orca.Environment
 	items         []ChatListItem
 	transcript    *orca.Transcript
@@ -50,6 +52,7 @@ type asyncResult struct {
 	sessionID     string
 	statusMsg     string
 	err           error
+	resolveErr    error
 	resolution    orca.Resolution
 	hasResolution bool
 	progress      orca.InstallProgress
@@ -59,6 +62,22 @@ type asyncResult struct {
 	unpaired      bool
 	resetOrcaBin  bool
 	loadErr       error
+}
+
+type loadOutcome struct {
+	envs         []orca.Environment
+	envName      string
+	items        []ChatListItem
+	autoOpenPair bool
+	unpaired     bool
+	err          error
+}
+
+type resolveLoadResult struct {
+	resolution orca.Resolution
+	resolveErr error
+	outcome    loadOutcome
+	cancelled  bool
 }
 
 // App encapsulates the entire UI state machine, rendering, and async Orca calls.
@@ -75,6 +94,9 @@ type App struct {
 	onBinResolved func(string)
 	resolution    orca.Resolution
 	hasResolved   bool
+	resolveMu     sync.Mutex
+	resolveGen    uint64
+	resolveCancel context.CancelFunc
 
 	// Install / Update view state (ViewInstall)
 	installMode          bool
@@ -212,6 +234,99 @@ func (a *App) CurrentEnv() string {
 	return a.envs[a.envIdx].Name
 }
 
+func (a *App) cliReady() bool {
+	if a.provisioner == nil {
+		return true
+	}
+	return a.hasResolved && a.resolution.Source != orca.SourceNone
+}
+
+func (a *App) requireCLIReady() bool {
+	if a.cliReady() {
+		return true
+	}
+	if !a.hasResolved {
+		a.setStatus("正在探测 Orca CLI，请稍候...")
+	} else {
+		a.setStatus("未检测到可用的 Orca CLI，请先安装或配置")
+	}
+	return false
+}
+
+func (a *App) beginResolveOp(parent context.Context) (context.Context, context.CancelFunc, uint64) {
+	a.resolveMu.Lock()
+	defer a.resolveMu.Unlock()
+	if a.resolveCancel != nil {
+		a.resolveCancel()
+		a.resolveCancel = nil
+	}
+	a.resolveGen++
+	gen := a.resolveGen
+	opCtx, cancel := context.WithCancel(parent)
+	a.resolveCancel = cancel
+	return opCtx, cancel, gen
+}
+
+func (a *App) currentResolveGen() uint64 {
+	a.resolveMu.Lock()
+	defer a.resolveMu.Unlock()
+	return a.resolveGen
+}
+
+func (a *App) applyBinIfCurrent(gen uint64, binPath string) bool {
+	a.resolveMu.Lock()
+	defer a.resolveMu.Unlock()
+	if gen != 0 && gen != a.resolveGen {
+		return false
+	}
+	if a.onBinResolved != nil {
+		a.onBinResolved(binPath)
+	}
+	return true
+}
+
+func (a *App) cancelActiveOps() {
+	a.cancelActiveInstall()
+	a.resolveMu.Lock()
+	cancel := a.resolveCancel
+	a.resolveCancel = nil
+	a.resolveMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (a *App) resolveAndLoad(
+	ctx context.Context,
+	gen uint64,
+	prov orca.Provisioner,
+	cfgBin string,
+	explicit bool,
+	defaultEnv string,
+) resolveLoadResult {
+	res, resolveErr := prov.Resolve(ctx, cfgBin, explicit)
+	if ctx.Err() != nil {
+		return resolveLoadResult{cancelled: true}
+	}
+	if resolveErr != nil || res.Source == orca.SourceNone {
+		return resolveLoadResult{
+			resolution: res,
+			resolveErr: resolveErr,
+		}
+	}
+	if !a.applyBinIfCurrent(gen, res.BinPath) {
+		return resolveLoadResult{cancelled: true}
+	}
+	outcome := a.loadEnvironmentsAndBots(ctx, defaultEnv, false)
+	if ctx.Err() != nil {
+		return resolveLoadResult{cancelled: true}
+	}
+	return resolveLoadResult{
+		resolution: res,
+		outcome:    outcome,
+	}
+}
+
 // StartInitialLoad triggers background CLI resolution (when a Provisioner is configured)
 // and fetches environments, bots, and chats.
 func (a *App) StartInitialLoad(ctx context.Context) {
@@ -259,46 +374,41 @@ func (a *App) StartInitialLoad(ctx context.Context) {
 	cfgBin := a.cfg.OrcaBin
 	explicit := a.explicitBin
 	defaultEnv := a.cfg.DefaultEnvironment
-	onBin := a.onBinResolved
+	opCtx, cancel, gen := a.beginResolveOp(ctx)
 
 	go func() {
-		res, resolveErr := prov.Resolve(ctx, cfgBin, explicit)
-		if resolveErr != nil || res.Source == orca.SourceNone {
+		defer cancel()
+		r := a.resolveAndLoad(opCtx, gen, prov, cfgBin, explicit, defaultEnv)
+		if r.cancelled {
+			return
+		}
+		if r.resolveErr != nil || r.resolution.Source == orca.SourceNone {
 			a.resultsCh <- asyncResult{
 				kind:          "resolve_missing",
-				resolution:    res,
+				gen:           gen,
+				resolution:    r.resolution,
 				hasResolution: true,
-				err:           resolveErr,
+				resolveErr:    r.resolveErr,
 			}
 			return
 		}
-		if onBin != nil && res.BinPath != "" {
-			onBin(res.BinPath)
-		}
 
-		envs, targetEnv, items, autoOpenPair, unpaired, loadErr := a.loadEnvironmentsAndBots(ctx, defaultEnv, false)
 		a.resultsCh <- asyncResult{
 			kind:          "init",
-			resolution:    res,
+			gen:           gen,
+			resolution:    r.resolution,
 			hasResolution: true,
-			envs:          envs,
-			envName:       targetEnv,
-			items:         items,
-			autoOpenPair:  autoOpenPair,
-			unpaired:      unpaired,
-			err:           loadErr,
+			envs:          r.outcome.envs,
+			envName:       r.outcome.envName,
+			items:         r.outcome.items,
+			autoOpenPair:  r.outcome.autoOpenPair,
+			unpaired:      r.outcome.unpaired,
+			loadErr:       r.outcome.err,
 		}
 	}()
 }
 
-func (a *App) loadEnvironmentsAndBots(ctx context.Context, defaultEnv string, fromInstall bool) (
-	envs []orca.Environment,
-	targetEnv string,
-	items []ChatListItem,
-	autoOpenPair bool,
-	unpaired bool,
-	err error,
-) {
+func (a *App) loadEnvironmentsAndBots(ctx context.Context, defaultEnv string, fromInstall bool) loadOutcome {
 	envs, envErr := a.svc.ListEnvironments(ctx)
 	if len(envs) == 0 {
 		envs = []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}
@@ -306,51 +416,90 @@ func (a *App) loadEnvironmentsAndBots(ctx context.Context, defaultEnv string, fr
 
 	firstRemote, hasRemote := findFirstRemoteEnv(envs)
 	if !hasRemote {
-		targetEnv = envs[0].Name
+		targetEnv := envs[0].Name
 		if fromInstall {
-			return envs, targetEnv, nil, true, true, envErr
+			return loadOutcome{
+				envs:         envs,
+				envName:      targetEnv,
+				autoOpenPair: true,
+				unpaired:     true,
+				err:          envErr,
+			}
 		}
 		localItems, botErr := a.fetchBotChats(ctx, targetEnv)
 		if botErr == nil && len(localItems) > 0 {
-			return envs, targetEnv, localItems, false, false, envErr
+			return loadOutcome{
+				envs:    envs,
+				envName: targetEnv,
+				items:   localItems,
+				err:     envErr,
+			}
 		}
 		if envErr != nil {
-			return envs, targetEnv, nil, false, false, envErr
+			return loadOutcome{
+				envs:    envs,
+				envName: targetEnv,
+				err:     envErr,
+			}
 		}
-		return envs, targetEnv, nil, false, true, nil
+		return loadOutcome{
+			envs:     envs,
+			envName:  targetEnv,
+			unpaired: true,
+		}
 	}
 
 	if defaultEnv != "" && defaultEnv != "local" && hasEnvByName(envs, defaultEnv) {
-		targetEnv = defaultEnv
+		targetEnv := defaultEnv
 		items, botErr := a.fetchBotChats(ctx, targetEnv)
 		if botErr == nil {
 			botErr = envErr
 		}
-		return envs, targetEnv, items, false, false, botErr
+		return loadOutcome{
+			envs:    envs,
+			envName: targetEnv,
+			items:   items,
+			err:     botErr,
+		}
 	}
 
 	if fromInstall {
-		targetEnv = firstRemote.Name
+		targetEnv := firstRemote.Name
 		items, botErr := a.fetchBotChats(ctx, targetEnv)
 		if botErr == nil {
 			botErr = envErr
 		}
-		return envs, targetEnv, items, false, false, botErr
+		return loadOutcome{
+			envs:    envs,
+			envName: targetEnv,
+			items:   items,
+			err:     botErr,
+		}
 	}
 
 	if defaultEnv == "local" && hasEnvByName(envs, "local") {
 		localItems, localErr := a.fetchBotChats(ctx, "local")
-		if localErr == nil && len(localItems) > 0 {
-			return envs, "local", localItems, false, false, envErr
+		if localErr == nil {
+			return loadOutcome{
+				envs:    envs,
+				envName: "local",
+				items:   localItems,
+				err:     envErr,
+			}
 		}
 	}
 
-	targetEnv = firstRemote.Name
+	targetEnv := firstRemote.Name
 	items, botErr := a.fetchBotChats(ctx, targetEnv)
 	if botErr == nil {
 		botErr = envErr
 	}
-	return envs, targetEnv, items, false, false, botErr
+	return loadOutcome{
+		envs:    envs,
+		envName: targetEnv,
+		items:   items,
+		err:     botErr,
+	}
 }
 
 func findFirstRemoteEnv(envs []orca.Environment) (orca.Environment, bool) {
@@ -498,6 +647,13 @@ func (a *App) selectEnvByName(name string) {
 
 // HandleAsyncResult processes a completed background Orca CLI call on the UI goroutine.
 func (a *App) HandleAsyncResult(res asyncResult) {
+	switch res.kind {
+	case "resolve_missing", "init", "install_done", "uninstall_done", "reprobe_done":
+		if res.gen != 0 && res.gen != a.currentResolveGen() {
+			return
+		}
+	}
+
 	a.dirty = true
 	switch res.kind {
 	case "resolve_missing":
@@ -506,13 +662,18 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 			a.resolution = res.resolution
 			a.hasResolved = true
 		}
+		a.applyBinIfCurrent(res.gen, "")
 		a.view = ViewInstall
 		a.installMode = false
 		a.installFromSettings = false
 		a.installCancelled = false
-		if res.err != nil {
-			a.installErr = res.err.Error()
-			a.setError(res.err.Error())
+		resolveErr := res.resolveErr
+		if resolveErr == nil {
+			resolveErr = res.err
+		}
+		if resolveErr != nil {
+			a.installErr = resolveErr.Error()
+			a.setError(resolveErr.Error())
 		} else {
 			a.installErr = ""
 			if !res.resolution.CanAutoInstall {
@@ -526,6 +687,9 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 		if res.hasResolution {
 			a.resolution = res.resolution
 			a.hasResolved = true
+			if res.resolution.Source != orca.SourceNone && res.resolution.BinPath != "" {
+				a.applyBinIfCurrent(res.gen, res.resolution.BinPath)
+			}
 		}
 		if len(res.envs) > 0 {
 			a.envs = res.envs
@@ -534,8 +698,12 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 		a.items = res.items
 		a.itemIdx = 0
 		a.itemScroll = 0
-		if res.err != nil {
-			a.setError(res.err.Error())
+		loadErr := res.loadErr
+		if loadErr == nil {
+			loadErr = res.err
+		}
+		if loadErr != nil {
+			a.setError(loadErr.Error())
 		} else if res.unpaired {
 			a.setStatus("Orca CLI 已就绪，按 5/P 配对远程主机")
 		} else {
@@ -567,6 +735,9 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 		if res.hasResolution {
 			a.resolution = res.resolution
 			a.hasResolved = true
+			if res.resolution.Source != orca.SourceNone && res.resolution.BinPath != "" {
+				a.applyBinIfCurrent(res.gen, res.resolution.BinPath)
+			}
 		}
 		if len(res.envs) > 0 {
 			a.envs = res.envs
@@ -583,7 +754,11 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 
 		if fromSettings && hadWorking {
 			a.view = ViewSettings
-			a.setStatus("托管 Orca CLI 更新完成")
+			if res.loadErr != nil {
+				a.setError("托管 Orca CLI 已更新，但加载失败: " + res.loadErr.Error())
+			} else {
+				a.setStatus("托管 Orca CLI 更新完成")
+			}
 		} else if res.autoOpenPair {
 			a.view = ViewPair
 			a.pairFocus = 0
@@ -602,7 +777,7 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 		a.uninstalling = false
 		a.uninstallConfirm = false
 		a.busy = false
-		if res.err != nil && !res.hasResolution {
+		if res.err != nil {
 			a.setError("卸载失败: " + res.err.Error())
 			return
 		}
@@ -615,7 +790,21 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 			a.resolution = res.resolution
 			a.hasResolved = true
 		}
+		if res.resolveErr != nil {
+			a.applyBinIfCurrent(res.gen, "")
+			a.items = nil
+			a.envs = []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}
+			a.envIdx = 0
+			a.installMode = false
+			a.installFromSettings = false
+			a.installCancelled = false
+			a.installErr = res.resolveErr.Error()
+			a.view = ViewInstall
+			a.setError("已卸载托管副本，探测失败: " + res.resolveErr.Error())
+			return
+		}
 		if res.resolution.Source == orca.SourceNone {
+			a.applyBinIfCurrent(res.gen, "")
 			a.items = nil
 			a.envs = []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}
 			a.envIdx = 0
@@ -627,6 +816,9 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 			a.setStatus("已卸载托管 Orca CLI")
 			return
 		}
+		if res.resolution.BinPath != "" {
+			a.applyBinIfCurrent(res.gen, res.resolution.BinPath)
+		}
 		if len(res.envs) > 0 {
 			a.envs = res.envs
 		}
@@ -637,7 +829,9 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 		if a.prevView == ViewInstall {
 			a.prevView = ViewHome
 		}
-		if res.resolution.Source == orca.SourceGlobal {
+		if res.loadErr != nil {
+			a.setError("已卸载托管副本，但加载环境失败: " + res.loadErr.Error())
+		} else if res.resolution.Source == orca.SourceGlobal {
 			a.setStatus("已卸载托管副本，已切换至全局 Orca CLI")
 		} else {
 			a.setStatus("已卸载托管副本，已切换至自定义 Orca CLI")
@@ -648,17 +842,28 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 			a.resolution = res.resolution
 			a.hasResolved = true
 		}
-		if res.err != nil {
-			a.setError("探测失败: " + res.err.Error())
+		resolveErr := res.resolveErr
+		if resolveErr == nil {
+			resolveErr = res.err
+		}
+		if resolveErr != nil {
 			if res.resolution.Source == orca.SourceNone {
+				a.applyBinIfCurrent(res.gen, "")
 				a.prevView = ViewInstall
+				a.installErr = resolveErr.Error()
 			}
+			a.setError("探测失败: " + resolveErr.Error())
 			return
 		}
 		if res.resolution.Source == orca.SourceNone {
+			a.applyBinIfCurrent(res.gen, "")
 			a.prevView = ViewInstall
+			a.installErr = ""
 			a.setStatus("未找到可用的 Orca CLI")
 			return
+		}
+		if res.resolution.BinPath != "" {
+			a.applyBinIfCurrent(res.gen, res.resolution.BinPath)
 		}
 		if len(res.envs) > 0 {
 			a.envs = res.envs
@@ -670,7 +875,11 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 		if a.prevView == ViewInstall {
 			a.prevView = ViewHome
 		}
-		a.setStatus("配置已保存，已切换 Orca CLI")
+		if res.loadErr != nil {
+			a.setError("已切换 Orca CLI，但加载失败: " + res.loadErr.Error())
+		} else {
+			a.setStatus("配置已保存，已切换 Orca CLI")
+		}
 	case "refresh_env":
 		a.busy = false
 		if res.err != nil {
@@ -749,7 +958,7 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 // HandleEvent routes keyboard, committed text, and quit events to the active view.
 func (a *App) HandleEvent(ctx context.Context, ev input.Event) {
 	if ev.Kind == input.EventQuit {
-		a.cancelActiveInstall()
+		a.cancelActiveOps()
 		a.quit = true
 		return
 	}
@@ -766,7 +975,7 @@ func (a *App) HandleEvent(ctx context.Context, ev input.Event) {
 
 	// Global quit shortcut Ctrl+Q
 	if k.Mods&input.ModCtrl != 0 && k.Code == input.KeyRune && unicode.ToLower(k.Rune) == 'q' {
-		a.cancelActiveInstall()
+		a.cancelActiveOps()
 		a.quit = true
 		return
 	}
@@ -879,17 +1088,25 @@ func (a *App) handleHomeKey(ctx context.Context, k input.KeyEvent) {
 	case input.KeyEnter:
 		a.openSelectedChat(ctx)
 	case input.KeyEscape:
-		now := time.Now()
-		if !a.escConfirm.IsZero() && now.Sub(a.escConfirm) < 2*time.Second {
-			a.quit = true
-			return
-		}
-		a.escConfirm = now
-		a.setStatus("再按一次 ESC 退出应用")
+		a.handleDoubleEscapeQuit()
 	}
 }
 
+func (a *App) handleDoubleEscapeQuit() {
+	now := time.Now()
+	if !a.escConfirm.IsZero() && now.Sub(a.escConfirm) < 2*time.Second {
+		a.cancelActiveOps()
+		a.quit = true
+		return
+	}
+	a.escConfirm = now
+	a.setStatus("再按一次 ESC 退出应用")
+}
+
 func (a *App) cycleEnvironment(ctx context.Context, delta int) {
+	if !a.requireCLIReady() {
+		return
+	}
 	if len(a.envs) <= 1 {
 		a.setStatus("仅 1 个节点，按 5 配对远程主机")
 		return
@@ -902,6 +1119,9 @@ func (a *App) cycleEnvironment(ctx context.Context, delta int) {
 }
 
 func (a *App) triggerRefreshEnv(ctx context.Context) {
+	if !a.requireCLIReady() {
+		return
+	}
 	env := a.CurrentEnv()
 	a.busy = true
 	a.statusError = false
@@ -919,6 +1139,9 @@ func (a *App) triggerRefreshEnv(ctx context.Context) {
 }
 
 func (a *App) openSelectedChat(ctx context.Context) {
+	if !a.requireCLIReady() {
+		return
+	}
 	if len(a.items) == 0 || a.itemIdx < 0 || a.itemIdx >= len(a.items) {
 		return
 	}
@@ -937,6 +1160,9 @@ func (a *App) openSelectedChat(ctx context.Context) {
 }
 
 func (a *App) triggerReadChat(ctx context.Context) {
+	if !a.requireCLIReady() {
+		return
+	}
 	if a.activeItem == nil {
 		return
 	}
@@ -1019,6 +1245,9 @@ func (a *App) scrollChat(deltaPx int) {
 }
 
 func (a *App) submitChatMessage(ctx context.Context) {
+	if !a.requireCLIReady() {
+		return
+	}
 	if a.sending || a.activeItem == nil {
 		return
 	}
@@ -1072,6 +1301,9 @@ func (a *App) submitChatMessage(ctx context.Context) {
 }
 
 func (a *App) openPairView() {
+	if !a.requireCLIReady() {
+		return
+	}
 	a.view = ViewPair
 	a.pairFocus = 0
 	a.dirty = true
@@ -1115,6 +1347,9 @@ func (a *App) handlePairKey(ctx context.Context, k input.KeyEvent) {
 }
 
 func (a *App) submitPair(ctx context.Context) {
+	if !a.requireCLIReady() {
+		return
+	}
 	if a.pairing {
 		return
 	}
@@ -1163,7 +1398,8 @@ func (a *App) startInstall(ctx context.Context, fromSettings bool) {
 		return
 	}
 
-	installCtx, cancel := context.WithCancel(ctx)
+	opCtx, opCancel, gen := a.beginResolveOp(ctx)
+	installCtx, cancel := context.WithCancel(opCtx)
 	a.installCancel = cancel
 	a.installMode = true
 	a.installFromSettings = fromSettings
@@ -1184,9 +1420,9 @@ func (a *App) startInstall(ctx context.Context, fromSettings bool) {
 	prov := a.provisioner
 	baseURL := a.cfg.OrcaReleaseBaseURL
 	defaultEnv := a.cfg.DefaultEnvironment
-	onBin := a.onBinResolved
 
 	go func() {
+		defer opCancel()
 		defer cancel()
 		onProgress := func(p orca.InstallProgress) {
 			// Leave headroom in resultsCh so terminal results are never blocked by progress bursts.
@@ -1204,6 +1440,7 @@ func (a *App) startInstall(ctx context.Context, fromSettings bool) {
 			cancelled := errors.Is(err, context.Canceled) || installCtx.Err() != nil
 			a.resultsCh <- asyncResult{
 				kind:         "install_done",
+				gen:          gen,
 				err:          err,
 				cancelled:    cancelled,
 				fromSettings: fromSettings,
@@ -1211,22 +1448,26 @@ func (a *App) startInstall(ctx context.Context, fromSettings bool) {
 			return
 		}
 
-		if onBin != nil && res.BinPath != "" {
-			onBin(res.BinPath)
+		if !a.applyBinIfCurrent(gen, res.BinPath) {
+			return
 		}
 
-		envs, targetEnv, items, autoOpenPair, unpaired, loadErr := a.loadEnvironmentsAndBots(ctx, defaultEnv, true)
+		outcome := a.loadEnvironmentsAndBots(opCtx, defaultEnv, true)
+		if opCtx.Err() != nil {
+			return
+		}
 		a.resultsCh <- asyncResult{
 			kind:          "install_done",
+			gen:           gen,
 			resolution:    res,
 			hasResolution: true,
-			envs:          envs,
-			envName:       targetEnv,
-			items:         items,
-			autoOpenPair:  autoOpenPair,
-			unpaired:      unpaired,
+			envs:          outcome.envs,
+			envName:       outcome.envName,
+			items:         outcome.items,
+			autoOpenPair:  outcome.autoOpenPair,
+			unpaired:      outcome.unpaired,
 			fromSettings:  fromSettings,
-			loadErr:       loadErr,
+			loadErr:       outcome.err,
 		}
 	}()
 }
@@ -1278,13 +1519,7 @@ func (a *App) handleInstallKey(ctx context.Context, k input.KeyEvent) {
 			a.dirty = true
 			return
 		}
-		now := time.Now()
-		if !a.escConfirm.IsZero() && now.Sub(a.escConfirm) < 2*time.Second {
-			a.quit = true
-			return
-		}
-		a.escConfirm = now
-		a.setStatus("再按一次 ESC 退出应用")
+		a.handleDoubleEscapeQuit()
 	}
 }
 
@@ -1307,7 +1542,6 @@ func (a *App) startUninstall(ctx context.Context) {
 	cfgBin := a.cfg.OrcaBin
 	explicit := a.explicitBin
 	defaultEnv := a.cfg.DefaultEnvironment
-	onBin := a.onBinResolved
 
 	resetOrcaBin := orca.IsManagedPath(cfgBin, prevManagedPath)
 	resolveBin := cfgBin
@@ -1317,42 +1551,35 @@ func (a *App) startUninstall(ctx context.Context) {
 		resolveExplicit = false
 	}
 
+	opCtx, cancel, gen := a.beginResolveOp(ctx)
 	go func() {
-		if err := prov.Uninstall(ctx); err != nil {
+		defer cancel()
+		if err := prov.Uninstall(opCtx); err != nil {
 			a.resultsCh <- asyncResult{
 				kind: "uninstall_done",
+				gen:  gen,
 				err:  err,
 			}
 			return
 		}
 
-		newRes, resolveErr := prov.Resolve(ctx, resolveBin, resolveExplicit)
-		if resolveErr != nil || newRes.Source == orca.SourceNone {
-			a.resultsCh <- asyncResult{
-				kind:          "uninstall_done",
-				resolution:    newRes,
-				hasResolution: true,
-				resetOrcaBin:  resetOrcaBin,
-				err:           resolveErr,
-			}
+		r := a.resolveAndLoad(opCtx, gen, prov, resolveBin, resolveExplicit, defaultEnv)
+		if r.cancelled {
 			return
 		}
-
-		if onBin != nil && newRes.BinPath != "" {
-			onBin(newRes.BinPath)
-		}
-		envs, targetEnv, items, autoOpenPair, unpaired, loadErr := a.loadEnvironmentsAndBots(ctx, defaultEnv, false)
 		a.resultsCh <- asyncResult{
 			kind:          "uninstall_done",
-			resolution:    newRes,
+			gen:           gen,
+			resolution:    r.resolution,
 			hasResolution: true,
 			resetOrcaBin:  resetOrcaBin,
-			envs:          envs,
-			envName:       targetEnv,
-			items:         items,
-			autoOpenPair:  autoOpenPair,
-			unpaired:      unpaired,
-			loadErr:       loadErr,
+			resolveErr:    r.resolveErr,
+			envs:          r.outcome.envs,
+			envName:       r.outcome.envName,
+			items:         r.outcome.items,
+			autoOpenPair:  r.outcome.autoOpenPair,
+			unpaired:      r.outcome.unpaired,
+			loadErr:       r.outcome.err,
 		}
 	}()
 }
@@ -1370,33 +1597,26 @@ func (a *App) startReprobe(ctx context.Context) {
 	cfgBin := a.cfg.OrcaBin
 	explicit := a.explicitBin
 	defaultEnv := a.cfg.DefaultEnvironment
-	onBin := a.onBinResolved
+	opCtx, cancel, gen := a.beginResolveOp(ctx)
 
 	go func() {
-		res, resolveErr := prov.Resolve(ctx, cfgBin, explicit)
-		if resolveErr != nil || res.Source == orca.SourceNone {
-			a.resultsCh <- asyncResult{
-				kind:          "reprobe_done",
-				resolution:    res,
-				hasResolution: true,
-				err:           resolveErr,
-			}
+		defer cancel()
+		r := a.resolveAndLoad(opCtx, gen, prov, cfgBin, explicit, defaultEnv)
+		if r.cancelled {
 			return
 		}
-		if onBin != nil && res.BinPath != "" {
-			onBin(res.BinPath)
-		}
-		envs, targetEnv, items, autoOpenPair, unpaired, loadErr := a.loadEnvironmentsAndBots(ctx, defaultEnv, false)
 		a.resultsCh <- asyncResult{
 			kind:          "reprobe_done",
-			resolution:    res,
+			gen:           gen,
+			resolution:    r.resolution,
 			hasResolution: true,
-			envs:          envs,
-			envName:       targetEnv,
-			items:         items,
-			autoOpenPair:  autoOpenPair,
-			unpaired:      unpaired,
-			loadErr:       loadErr,
+			resolveErr:    r.resolveErr,
+			envs:          r.outcome.envs,
+			envName:       r.outcome.envName,
+			items:         r.outcome.items,
+			autoOpenPair:  r.outcome.autoOpenPair,
+			unpaired:      r.outcome.unpaired,
+			loadErr:       r.outcome.err,
 		}
 	}()
 }

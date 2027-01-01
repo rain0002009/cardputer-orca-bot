@@ -258,13 +258,24 @@ func TestResolveAvoidsLinuxGNOMEScreenReader(t *testing.T) {
 	}
 
 	// Auto-detect with legacy "orca" or "" must NOT execute bare orca on Linux.
-	for _, cfgBin := range []string{"", "orca", "/usr/bin/orca"} {
+	for _, cfgBin := range []string{"", "orca"} {
 		res, err := p.Resolve(ctx, cfgBin, false)
 		if err != nil {
 			t.Fatalf("Resolve(%q) returned unexpected err: %v", cfgBin, err)
 		}
 		if res.Source != SourceNone {
 			t.Fatalf("Resolve(%q) = %+v, want SourceNone", cfgBin, res)
+		}
+	}
+	// System GNOME paths (including non-canonical /usr/bin/./orca) must be rejected with error
+	// and ZERO runner invocations.
+	for _, sysPath := range []string{"/usr/bin/orca", "/usr/bin/./orca", "/usr/bin//orca/", "/bin/./orca", "/usr/local/../bin/orca"} {
+		res, err := p.Resolve(ctx, sysPath, false)
+		if err == nil {
+			t.Fatalf("Resolve(%q) expected error, got nil (res=%+v)", sysPath, res)
+		}
+		if res.Source != SourceNone {
+			t.Fatalf("Resolve(%q) = %+v, want SourceNone", sysPath, res)
 		}
 	}
 	if len(runner.recordedCalls()) != 0 {
@@ -872,4 +883,365 @@ func TestIsManagedPath(t *testing.T) {
 	if IsManagedPath("", managedBin) {
 		t.Fatalf("empty path must not be recognized as managed path")
 	}
+}
+
+func TestIsLinuxSystemOrcaPathCanonicalization(t *testing.T) {
+	blocked := []string{
+		"/usr/bin/orca",
+		"/usr/bin/./orca",
+		"/usr/bin//orca",
+		"/usr/bin/orca/",
+		"/usr/local/../bin/orca",
+		"/bin/orca",
+		"/bin/./orca",
+		`\usr\bin\.\orca`,
+	}
+	for _, p := range blocked {
+		if !isLinuxSystemOrcaPath(p) {
+			t.Errorf("isLinuxSystemOrcaPath(%q) = false, want true", p)
+		}
+	}
+
+	allowed := []string{
+		"/usr/bin/orca-ide",
+		"/usr/local/bin/orca",
+		"/home/user/.local/bin/orca-ide",
+		"",
+	}
+	for _, p := range allowed {
+		if isLinuxSystemOrcaPath(p) {
+			t.Errorf("isLinuxSystemOrcaPath(%q) = true, want false", p)
+		}
+	}
+}
+
+func TestResolveBareOrcaOnLinuxRequiresPositiveHelpCheck(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	bareOrca := filepath.Join(root, "opt", "orca")
+	orcaIde := filepath.Join(root, "opt", "orca-ide")
+	createFakeExecutable(t, bareOrca, "fake-elf")
+	createFakeExecutable(t, orcaIde, "fake-elf")
+
+	t.Run("bare orca with GNOME-style version 46.1 rejected when help lacks Stably markers", func(t *testing.T) {
+		runner := &funcRunner{
+			fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, int, error) {
+				if len(args) == 1 && args[0] == "--version" {
+					return []byte("46.1\n"), nil, 0, nil
+				}
+				if len(args) == 1 && args[0] == "--help" {
+					return []byte("Usage: orca [OPTION...]\n  -r, --replace\n"), nil, 0, nil
+				}
+				return nil, nil, 1, errors.New("unexpected args")
+			},
+		}
+		p := &DefaultProvisioner{
+			GOOS:       "linux",
+			GOARCH:     "arm64",
+			HomeDir:    filepath.Join(root, "home"),
+			ManagedDir: filepath.Join(root, "managed"),
+			Runner:     runner,
+		}
+		res, err := p.Resolve(ctx, bareOrca, false)
+		if err == nil || res.Source != SourceNone {
+			t.Fatalf("expected bare orca with non-Stably --help to be rejected, got res=%+v err=%v", res, err)
+		}
+		calls := runner.recordedCalls()
+		if len(calls) != 2 || calls[0].args[0] != "--version" || calls[1].args[0] != "--help" {
+			t.Fatalf("expected --version followed by --help, got %+v", calls)
+		}
+	})
+
+	t.Run("bare orca accepted when help confirms Stably Orca CLI", func(t *testing.T) {
+		runner := &funcRunner{
+			fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, int, error) {
+				if len(args) == 1 && args[0] == "--version" {
+					return []byte("1.4.329\n"), nil, 0, nil
+				}
+				if len(args) == 1 && args[0] == "--help" {
+					return []byte("Usage: orca <command>\nCommands:\n  environment  Manage remote environments\n  bot          Manage bots\n"), nil, 0, nil
+				}
+				return nil, nil, 1, errors.New("unexpected args")
+			},
+		}
+		p := &DefaultProvisioner{
+			GOOS:       "linux",
+			GOARCH:     "arm64",
+			HomeDir:    filepath.Join(root, "home"),
+			ManagedDir: filepath.Join(root, "managed"),
+			Runner:     runner,
+		}
+		res, err := p.Resolve(ctx, bareOrca, false)
+		if err != nil || res.Source != SourceCustom || res.BinPath != bareOrca || res.Version != "1.4.329" {
+			t.Fatalf("expected bare Stably orca to be accepted, got res=%+v err=%v", res, err)
+		}
+		calls := runner.recordedCalls()
+		if len(calls) != 2 || calls[0].args[0] != "--version" || calls[1].args[0] != "--help" {
+			t.Fatalf("expected --version followed by --help, got %+v", calls)
+		}
+	})
+
+	t.Run("orca-ide stays fast with --version only", func(t *testing.T) {
+		runner := &funcRunner{
+			fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, int, error) {
+				if len(args) == 1 && args[0] == "--version" {
+					return []byte("orca-ide 1.4.329\n"), nil, 0, nil
+				}
+				t.Errorf("unexpected extra invocation for orca-ide: %v", args)
+				return nil, nil, 1, errors.New("unexpected")
+			},
+		}
+		p := &DefaultProvisioner{
+			GOOS:       "linux",
+			GOARCH:     "arm64",
+			HomeDir:    filepath.Join(root, "home"),
+			ManagedDir: filepath.Join(root, "managed"),
+			Runner:     runner,
+		}
+		res, err := p.Resolve(ctx, orcaIde, false)
+		if err != nil || res.Source != SourceCustom {
+			t.Fatalf("expected orca-ide to succeed, got res=%+v err=%v", res, err)
+		}
+		if len(runner.recordedCalls()) != 1 {
+			t.Fatalf("expected 1 runner call (--version only) for orca-ide, got %+v", runner.recordedCalls())
+		}
+	})
+}
+
+func TestResolveStrictCustomPrecedenceNoSilentFallback(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	pathDir := filepath.Join(root, "pathbin")
+	globalBin := filepath.Join(pathDir, "orca-ide")
+	managedDir := filepath.Join(home, ".local", "share", "cardputer-orca-bot", "orca")
+	managedBin := filepath.Join(managedDir, "current", "bin", "orca-ide")
+	createFakeExecutable(t, globalBin, "global")
+	createFakeExecutable(t, managedBin, "managed")
+
+	runner := &funcRunner{
+		fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, int, error) {
+			if filepath.Clean(name) == filepath.Clean(globalBin) {
+				return []byte("orca-ide 1.5.0\n"), nil, 0, nil
+			}
+			if filepath.Clean(name) == filepath.Clean(managedBin) {
+				return []byte("orca-ide 1.4.0\n"), nil, 0, nil
+			}
+			return nil, []byte("no such file"), 127, errors.New("exec failed")
+		},
+	}
+
+	p := &DefaultProvisioner{
+		GOOS:       "linux",
+		GOARCH:     "arm64",
+		HomeDir:    home,
+		ManagedDir: managedDir,
+		PathEnv:    pathDir,
+		Runner:     runner,
+	}
+
+	// Non-explicit custom path in config.json / Settings that fails MUST return SourceNone + error,
+	// NEVER silently fall back to global or managed CLI, while preserving managed metadata.
+	for _, badBin := range []string{filepath.Join(root, "missing", "orca-ide"), "typo-orca-cli"} {
+		res, err := p.Resolve(ctx, badBin, false)
+		if err == nil {
+			t.Fatalf("Resolve(%q, false) expected error, got nil (res=%+v)", badBin, res)
+		}
+		if res.Source != SourceNone || res.BinPath != "" {
+			t.Fatalf("Resolve(%q, false) must return SourceNone with empty BinPath, got %+v", badBin, res)
+		}
+		if !res.ManagedInstalled || res.ManagedPath != managedBin || !res.CanAutoInstall {
+			t.Fatalf("Resolve(%q, false) lost metadata: %+v", badBin, res)
+		}
+	}
+
+	// Clearing orca_bin to "" restores auto-detect (global -> managed).
+	res, err := p.Resolve(ctx, "", false)
+	if err != nil || res.Source != SourceGlobal || res.BinPath != globalBin {
+		t.Fatalf("Resolve(\"\", false) = %+v (err=%v), want SourceGlobal", res, err)
+	}
+}
+
+func TestInstallEnforcesMaxArchiveSizeCap(t *testing.T) {
+	ctx := context.Background()
+	payload := bytes.Repeat([]byte("Z"), 8*1024)
+	archiveBytes, archiveSHA := buildTestTarGz(t, []tarEntry{
+		{name: "top/bin/orca-ide", body: payload, mode: 0o755},
+	})
+	limit := int64(len(archiveBytes) - 1)
+	if limit < 1 {
+		t.Fatalf("unexpected tiny archive size: %d", len(archiveBytes))
+	}
+
+	for _, tc := range []struct {
+		name              string
+		sendContentLength bool
+	}{
+		{name: "with Content-Length header", sendContentLength: true},
+		{name: "chunked without Content-Length", sendContentLength: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			managedDir := filepath.Join(root, "managed")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/" + ChecksumsFilename:
+					_, _ = fmt.Fprintf(w, "%s  orca-server-linux-arm64.tar.gz\n", archiveSHA)
+				case "/orca-server-linux-arm64.tar.gz":
+					if tc.sendContentLength {
+						w.Header().Set("Content-Length", fmt.Sprintf("%d", len(archiveBytes)))
+					} else {
+						w.Header().Set("Transfer-Encoding", "chunked")
+					}
+					w.WriteHeader(http.StatusOK)
+					if fl, ok := w.(http.Flusher); ok && !tc.sendContentLength {
+						fl.Flush()
+					}
+					_, _ = w.Write(archiveBytes)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			p := &DefaultProvisioner{
+				GOOS:            "linux",
+				GOARCH:          "arm64",
+				HomeDir:         filepath.Join(root, "home"),
+				ManagedDir:      managedDir,
+				HTTPClient:      srv.Client(),
+				Runner:          &funcRunner{},
+				MaxArchiveBytes: limit,
+			}
+
+			_, err := p.Install(ctx, InstallOptions{ReleaseBaseURL: srv.URL}, nil)
+			if err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+				t.Fatalf("expected max archive size error, got %v", err)
+			}
+			assertNoStagingDirs(t, managedDir)
+		})
+	}
+}
+
+func TestExtractTarGzTypeRegPreExistingSymlinkAndHardlinkParentSafety(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("TypeReg removes pre-existing symlink instead of writing through it", func(t *testing.T) {
+		root := t.TempDir()
+		destDir := filepath.Join(root, "dest")
+		if err := os.MkdirAll(filepath.Join(destDir, "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		victimFile := filepath.Join(root, "victim.txt")
+		if err := os.WriteFile(victimFile, []byte("original-secret"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		symlinkPath := filepath.Join(destDir, "bin", "orca-ide")
+		if err := os.Symlink(victimFile, symlinkPath); err != nil {
+			t.Skipf("os.Symlink unavailable on this platform/privilege level: %v", err)
+		}
+
+		archiveBytes, _ := buildTestTarGz(t, []tarEntry{
+			{name: "top/bin/orca-ide", body: []byte("new-binary"), mode: 0o755},
+		})
+		archivePath := filepath.Join(root, "test.tar.gz")
+		if err := os.WriteFile(archivePath, archiveBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := extractTarGzStripOne(ctx, archivePath, destDir); err != nil {
+			t.Fatalf("extractTarGzStripOne failed: %v", err)
+		}
+
+		// Victim file outside destDir MUST remain untouched.
+		gotVictim, err := os.ReadFile(victimFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotVictim) != "original-secret" {
+			t.Fatalf("pre-existing symlink target was overwritten: got %q", string(gotVictim))
+		}
+		// Extracted path must now be a regular file, not a symlink.
+		info, err := os.Lstat(symlinkPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			t.Fatalf("extracted entry is still a symlink")
+		}
+		gotBin, err := os.ReadFile(symlinkPath)
+		if err != nil || string(gotBin) != "new-binary" {
+			t.Fatalf("extracted file content = %q (err=%v), want new-binary", string(gotBin), err)
+		}
+	})
+
+	t.Run("TypeLink rejects hardlink target with symlink parent directory", func(t *testing.T) {
+		root := t.TempDir()
+		destDir := filepath.Join(root, "dest")
+		outsideDir := filepath.Join(root, "outside")
+		if err := os.MkdirAll(destDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(outsideDir, "secret.txt"), []byte("secret"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideDir, filepath.Join(destDir, "linkdir")); err != nil {
+			t.Skipf("os.Symlink unavailable on this platform/privilege level: %v", err)
+		}
+
+		archiveBytes, _ := buildTestTarGz(t, []tarEntry{
+			{name: "top/stolen.txt", typeflag: tar.TypeLink, linkname: "top/linkdir/secret.txt"},
+		})
+		archivePath := filepath.Join(root, "hardlink.tar.gz")
+		if err := os.WriteFile(archivePath, archiveBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		err := extractTarGzStripOne(ctx, archivePath, destDir)
+		if err == nil || !strings.Contains(err.Error(), "unsafe symlink directory") {
+			t.Fatalf("expected symlink parent escape error for hardlink, got %v", err)
+		}
+	})
+
+	t.Run("TypeReg replaces existing regular file and refuses overwriting existing directory", func(t *testing.T) {
+		root := t.TempDir()
+		destDir := filepath.Join(root, "dest")
+		if err := os.MkdirAll(filepath.Join(destDir, "bin"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		existingFile := filepath.Join(destDir, "bin", "orca-ide")
+		if err := os.WriteFile(existingFile, []byte("old"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+
+		archiveBytes, _ := buildTestTarGz(t, []tarEntry{
+			{name: "top/bin/orca-ide", body: []byte("fresh"), mode: 0o755},
+		})
+		archivePath := filepath.Join(root, "replace.tar.gz")
+		if err := os.WriteFile(archivePath, archiveBytes, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := extractTarGzStripOne(ctx, archivePath, destDir); err != nil {
+			t.Fatalf("extractTarGzStripOne replacing existing file failed: %v", err)
+		}
+		got, err := os.ReadFile(existingFile)
+		if err != nil || string(got) != "fresh" {
+			t.Fatalf("got %q (err=%v), want fresh", string(got), err)
+		}
+
+		// Attempting to overwrite an existing directory with a regular file must fail.
+		dirConflictArchive, _ := buildTestTarGz(t, []tarEntry{
+			{name: "top/bin", body: []byte("not-a-dir"), mode: 0o644},
+		})
+		dirConflictPath := filepath.Join(root, "dirconflict.tar.gz")
+		if err := os.WriteFile(dirConflictPath, dirConflictArchive, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := extractTarGzStripOne(ctx, dirConflictPath, destDir); err == nil || !strings.Contains(err.Error(), "cannot overwrite directory") {
+			t.Fatalf("expected directory overwrite error, got %v", err)
+		}
+	})
 }

@@ -104,7 +104,7 @@ func main() {
 	if *demoMode {
 		svc = orca.NewDemoClient(350 * time.Millisecond)
 	} else {
-		cli = orca.NewClient(cfg.OrcaBin, orca.ExecRunner{})
+		cli = orca.NewUnboundClient(orca.ExecRunner{})
 		svc = cli
 		prov = orca.NewDefaultProvisioner()
 	}

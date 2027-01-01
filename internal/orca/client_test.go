@@ -255,3 +255,41 @@ func TestClientSetBinAndGetBinConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestNewUnboundClientRefusesBareOrcaBeforeSetBin(t *testing.T) {
+	mr := &mockRunner{
+		responses: []mockResponse{
+			{stdout: `{"id":"1","ok":true,"result":{"environments":[]}}`},
+		},
+	}
+	cli := NewUnboundClient(mr)
+	if got := cli.GetBin(); got != "" {
+		t.Fatalf("initial unbound GetBin = %q, want empty", got)
+	}
+	if _, err := cli.ListEnvironments(context.Background()); err == nil {
+		t.Fatal("expected error when invoking unbound client before SetBin")
+	}
+	if len(mr.calls) != 0 {
+		t.Fatalf("unbound client must not invoke Runner, got %+v", mr.calls)
+	}
+
+	cli.SetBin("/managed/current/bin/orca-ide")
+	if _, err := cli.ListEnvironments(context.Background()); err != nil {
+		t.Fatalf("ListEnvironments after SetBin failed: %v", err)
+	}
+	if len(mr.calls) != 1 || mr.calls[0].name != "/managed/current/bin/orca-ide" {
+		t.Fatalf("unexpected runner calls: %+v", mr.calls)
+	}
+
+	// Clearing bin unbinds the client again rather than falling back to bare "orca".
+	cli.SetBin("")
+	if got := cli.GetBin(); got != "" {
+		t.Fatalf("GetBin after clearing unbound client = %q, want empty", got)
+	}
+	if _, err := cli.ListEnvironments(context.Background()); err == nil {
+		t.Fatal("expected error after unbinding client")
+	}
+	if len(mr.calls) != 1 {
+		t.Fatalf("expected no additional Runner calls while unbound, got %+v", mr.calls)
+	}
+}

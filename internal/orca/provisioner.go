@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -24,9 +25,10 @@ const (
 	// ChecksumsFilename is the upstream SHA-256 manifest published alongside release archives.
 	ChecksumsFilename = "orca-server-sha256sums.txt"
 
-	progressMinBytes    = 64 * 1024
-	progressMinInterval = 100 * time.Millisecond
-	maxChecksumsBytes   = 1 << 20 // 1 MiB
+	progressMinBytes       = 64 * 1024
+	progressMinInterval    = 100 * time.Millisecond
+	maxChecksumsBytes      = 1 << 20   // 1 MiB
+	defaultMaxArchiveBytes = 512 << 20 // 512 MiB
 )
 
 // CLISource indicates where the resolved Orca CLI binary comes from.
@@ -84,14 +86,15 @@ type Provisioner interface {
 
 // DefaultProvisioner implements Provisioner using pure Go standard libraries.
 type DefaultProvisioner struct {
-	GOOS       string
-	GOARCH     string
-	HomeDir    string
-	ManagedDir string
-	PathEnv    string
-	HTTPClient *http.Client
-	Runner     CommandRunner
-	LookPath   func(file string) (string, error)
+	GOOS            string
+	GOARCH          string
+	HomeDir         string
+	ManagedDir      string
+	PathEnv         string
+	HTTPClient      *http.Client
+	Runner          CommandRunner
+	LookPath        func(file string) (string, error)
+	MaxArchiveBytes int64
 }
 
 // NewDefaultProvisioner constructs a DefaultProvisioner configured for the host environment.
@@ -172,6 +175,13 @@ func (p *DefaultProvisioner) httpClient() *http.Client {
 	return newDefaultHTTPClient()
 }
 
+func (p *DefaultProvisioner) maxArchiveBytes() int64 {
+	if p.MaxArchiveBytes > 0 {
+		return p.MaxArchiveBytes
+	}
+	return defaultMaxArchiveBytes
+}
+
 func managedBinaryPath(managedDir string) string {
 	if strings.TrimSpace(managedDir) == "" {
 		return ""
@@ -240,30 +250,26 @@ func (p *DefaultProvisioner) Resolve(ctx context.Context, configuredBin string, 
 	}
 
 	// Step 1: explicit override or custom configured path.
+	// Strict precedence: never silently fall through to global/managed CLI when a custom
+	// binary is configured and fails resolution or verification.
 	if isCustom {
 		candidate := cfgBin
 		if !hasPathSeparator(candidate) {
-			if found, ok := p.findOnPath(candidate, goos); ok {
-				candidate = found
-			} else if explicitOverride {
+			found, ok := p.findOnPath(candidate, goos)
+			if !ok {
 				return res, fmt.Errorf("configured Orca CLI %q not found on PATH", cfgBin)
-			} else {
-				candidate = ""
 			}
+			candidate = found
 		}
 
-		if candidate != "" {
-			version, err := p.verifyBinary(ctx, candidate, goos, explicitOverride)
-			if err == nil {
-				res.Source = SourceCustom
-				res.BinPath = candidate
-				res.Version = version
-				return res, nil
-			}
-			if explicitOverride {
-				return res, fmt.Errorf("explicit Orca CLI %q failed verification: %w", cfgBin, err)
-			}
+		version, err := p.verifyBinary(ctx, candidate, goos, explicitOverride)
+		if err != nil {
+			return res, fmt.Errorf("configured Orca CLI %q failed verification: %w", cfgBin, err)
 		}
+		res.Source = SourceCustom
+		res.BinPath = candidate
+		res.Version = version
+		return res, nil
 	}
 
 	// Step 2: global Orca CLI.
@@ -432,22 +438,39 @@ func isExecutableFile(path string) bool {
 	return info.Mode()&0o111 != 0
 }
 
-func isLinuxSystemOrcaPath(path string) bool {
-	normalized := strings.ReplaceAll(strings.TrimSpace(path), "\\", "/")
-	for strings.Contains(normalized, "//") {
-		normalized = strings.ReplaceAll(normalized, "//", "/")
+func isLinuxSystemOrcaPath(rawPath string) bool {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return false
 	}
-	normalized = strings.TrimSuffix(normalized, "/")
+	normalized := path.Clean(strings.ReplaceAll(trimmed, "\\", "/"))
 	if normalized == "/usr/bin/orca" || normalized == "/bin/orca" {
 		return true
 	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		resNorm := strings.ReplaceAll(resolved, "\\", "/")
+	if resolved, err := filepath.EvalSymlinks(trimmed); err == nil {
+		resNorm := path.Clean(strings.ReplaceAll(resolved, "\\", "/"))
 		if resNorm == "/usr/bin/orca" || resNorm == "/bin/orca" {
 			return true
 		}
 	}
 	return false
+}
+
+func isBareOrcaBinaryName(binPath string) bool {
+	trimmed := strings.TrimSpace(binPath)
+	if trimmed == "" {
+		return false
+	}
+	base := path.Base(path.Clean(strings.ReplaceAll(trimmed, "\\", "/")))
+	return strings.EqualFold(base, "orca")
+}
+
+func isStablyOrcaHelpOutput(stdout, stderr string) bool {
+	if isGNOMEOrcaOutput(stdout, stderr) {
+		return false
+	}
+	combined := strings.ToLower(stdout + "\n" + stderr)
+	return strings.Contains(combined, "orca") && strings.Contains(combined, "environment")
 }
 
 func isGNOMEOrcaScript(path string) bool {
@@ -521,6 +544,25 @@ func (p *DefaultProvisioner) verifyBinary(ctx context.Context, binPath, goos str
 	}
 	if version == "" {
 		return "", fmt.Errorf("%s --version produced empty output", binPath)
+	}
+
+	// On Linux, GNOME's screen reader `orca --version` often prints a bare version (e.g. "46.1").
+	// For bare `orca` binaries (not `orca-ide`), positively confirm Stably Orca CLI via `--help`.
+	if goos == "linux" && isBareOrcaBinaryName(binPath) {
+		helpOut, helpErr, helpCode, err := p.runner().Run(ctx, binPath, "--help")
+		if err != nil {
+			return "", fmt.Errorf("%s --help failed: %w", binPath, err)
+		}
+		if helpCode != 0 {
+			msg := strings.TrimSpace(string(helpErr))
+			if msg == "" {
+				msg = strings.TrimSpace(string(helpOut))
+			}
+			return "", fmt.Errorf("%s --help exited with code %d: %s", binPath, helpCode, msg)
+		}
+		if !isStablyOrcaHelpOutput(string(helpOut), string(helpErr)) {
+			return "", fmt.Errorf("%s --help did not confirm Stably Orca CLI (possible GNOME Orca screen reader)", binPath)
+		}
 	}
 	return version, nil
 }
@@ -733,6 +775,11 @@ func (p *DefaultProvisioner) downloadArchive(
 	}
 
 	total = resp.ContentLength
+	maxBytes := p.maxArchiveBytes()
+	if total > maxBytes {
+		return "", 0, total, fmt.Errorf("archive %s exceeds maximum allowed size (%d > %d bytes)", archiveURL, total, maxBytes)
+	}
+
 	f, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return "", 0, total, fmt.Errorf("create staging archive file: %w", err)
@@ -744,6 +791,7 @@ func (p *DefaultProvisioner) downloadArchive(
 	}()
 
 	hasher := sha256.New()
+	limitedBody := io.LimitReader(resp.Body, maxBytes+1)
 	buf := make([]byte, 32*1024)
 	lastReportBytes := int64(0)
 	lastReportTime := time.Now()
@@ -756,8 +804,11 @@ func (p *DefaultProvisioner) downloadArchive(
 			return "", downloaded, total, err
 		}
 
-		n, readErr := resp.Body.Read(buf)
+		n, readErr := limitedBody.Read(buf)
 		if n > 0 {
+			if downloaded+int64(n) > maxBytes {
+				return "", downloaded, total, fmt.Errorf("archive %s exceeds maximum allowed size (%d bytes)", archiveURL, maxBytes)
+			}
 			chunk := buf[:n]
 			if _, werr := f.Write(chunk); werr != nil {
 				return "", downloaded, total, fmt.Errorf("write staging archive: %w", werr)
@@ -858,8 +909,18 @@ func extractTarGzStripOne(ctx context.Context, archivePath, destDir string) erro
 			if err := os.MkdirAll(parent, 0o755); err != nil {
 				return err
 			}
+			if info, statErr := os.Lstat(targetPath); statErr == nil {
+				if info.IsDir() {
+					return fmt.Errorf("cannot overwrite directory %q with regular file", relPath)
+				}
+				if err := os.Remove(targetPath); err != nil {
+					return fmt.Errorf("remove existing entry %q: %w", relPath, err)
+				}
+			} else if !errors.Is(statErr, os.ErrNotExist) {
+				return statErr
+			}
 			mode := sanitizeFileMode(hdr.Mode)
-			out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+			out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, mode)
 			if err != nil {
 				return err
 			}
@@ -894,6 +955,9 @@ func extractTarGzStripOne(ctx context.Context, archivePath, destDir string) erro
 			linkTarget := filepath.Join(cleanDest, linkRel)
 			if !isPathWithin(linkTarget, cleanDest) {
 				return fmt.Errorf("unsafe hardlink target %q escapes destination", hdr.Linkname)
+			}
+			if err := ensureNoSymlinkParentEscape(cleanDest, filepath.Dir(linkTarget)); err != nil {
+				return err
 			}
 			parent := filepath.Dir(targetPath)
 			if err := ensureNoSymlinkParentEscape(cleanDest, parent); err != nil {
