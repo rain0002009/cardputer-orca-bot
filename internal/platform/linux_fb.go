@@ -249,8 +249,9 @@ func (b *linuxFBBackend) startInput(mode, explicitDev string) {
 				continue
 			}
 			b.inputFiles = append(b.inputFiles, f)
+			layout := detectEvdevLayout(devPath)
 			b.wg.Add(1)
-			go b.readEvdevLoop(f)
+			go b.readEvdevLoop(f, layout)
 		}
 		if len(b.inputFiles) > 0 {
 			b.inputMode = fmt.Sprintf("evdev(%d)", len(b.inputFiles))
@@ -327,9 +328,26 @@ func evdevSupportsKeys(path string) bool {
 	return hasEsc || hasEnter
 }
 
-func (b *linuxFBBackend) readEvdevLoop(f *os.File) {
+func detectEvdevLayout(devPath string) EvdevLayout {
+	lowerPath := strings.ToLower(devPath)
+	if strings.Contains(lowerPath, "cardputer-zero-internal") {
+		return EvdevLayoutCardputerZero
+	}
+	resolved := devPath
+	if target, err := filepath.EvalSymlinks(devPath); err == nil && target != "" {
+		resolved = target
+	}
+	base := filepath.Base(resolved)
+	nameBytes, err := os.ReadFile(filepath.Join("/sys/class/input", base, "device", "name"))
+	if err == nil && strings.Contains(strings.ToLower(string(nameBytes)), "tca8418") {
+		return EvdevLayoutCardputerZero
+	}
+	return EvdevLayoutStandard
+}
+
+func (b *linuxFBBackend) readEvdevLoop(f *os.File, layout EvdevLayout) {
 	defer b.wg.Done()
-	var dec EvdevDecoder
+	dec := NewEvdevDecoder(layout)
 	// On 64-bit Linux (arm64/amd64), struct input_event is 24 bytes:
 	// int64 tv_sec, int64 tv_usec, uint16 type, uint16 code, int32 value.
 	const evSize = 24

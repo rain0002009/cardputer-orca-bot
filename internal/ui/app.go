@@ -1419,6 +1419,8 @@ func (a *App) startInstall(ctx context.Context, fromSettings bool) {
 
 	prov := a.provisioner
 	baseURL := a.cfg.OrcaReleaseBaseURL
+	proxyEnabled := a.cfg.HTTPProxyEnabled
+	proxyURL := a.cfg.HTTPProxy
 	defaultEnv := a.cfg.DefaultEnvironment
 
 	go func() {
@@ -1435,7 +1437,11 @@ func (a *App) startInstall(ctx context.Context, fromSettings bool) {
 			}
 		}
 
-		res, err := prov.Install(installCtx, orca.InstallOptions{ReleaseBaseURL: baseURL}, onProgress)
+		res, err := prov.Install(installCtx, orca.InstallOptions{
+			ReleaseBaseURL:   baseURL,
+			HTTPProxyEnabled: proxyEnabled,
+			HTTPProxy:        proxyURL,
+		}, onProgress)
 		if err != nil {
 			cancelled := errors.Is(err, context.Canceled) || installCtx.Err() != nil
 			a.resultsCh <- asyncResult{
@@ -1491,10 +1497,13 @@ func (a *App) handleInstallKey(ctx context.Context, k input.KeyEvent) {
 				a.statusError = false
 				a.view = ViewSettings
 				a.settingsTab = 0
-				a.dirty = true
+				a.settingsEditing = false
+				a.uninstallConfirm = false
+				a.focusSettingsKey("http_proxy_enabled")
 				return
 			}
 			a.toggleSettings(0)
+			a.focusSettingsKey("http_proxy_enabled")
 			return
 		case '8', 'h':
 			a.toggleSettings(1)
@@ -1621,12 +1630,20 @@ func (a *App) startReprobe(ctx context.Context) {
 	}()
 }
 
+func (a *App) closeSettings() {
+	a.settingsEditing = false
+	a.uninstallConfirm = false
+	if a.statusError {
+		a.statusError = false
+		a.statusText = ""
+	}
+	a.view = a.prevView
+	a.dirty = true
+}
+
 func (a *App) toggleSettings(tab int) {
 	if a.view == ViewSettings && a.settingsTab == tab {
-		a.settingsEditing = false
-		a.uninstallConfirm = false
-		a.view = a.prevView
-		a.dirty = true
+		a.closeSettings()
 		return
 	}
 	if a.view != ViewSettings {
@@ -1639,6 +1656,8 @@ func (a *App) toggleSettings(tab int) {
 	a.dirty = true
 }
 
+const settingsVisibleRows = 6
+
 type settingItem struct {
 	key     string
 	label   string
@@ -1646,110 +1665,206 @@ type settingItem struct {
 	editVal func(config.Config) string
 	apply   func(*config.Config, string) error
 	step    func(*config.Config, int)
+	toggle  func(*App)
 	action  string
 }
 
-var settingsSchema = []settingItem{
-	{
-		key:   "orca_bin",
-		label: "Orca CLI",
-		display: func(a *App) string {
-			if a.cfg.OrcaBin != "" {
-				return a.cfg.OrcaBin
-			}
-			if a.hasResolved {
-				switch a.resolution.Source {
-				case orca.SourceGlobal:
-					return "(自动: 全局)"
-				case orca.SourceManaged:
-					return "(自动: 托管)"
-				case orca.SourceCustom:
-					return "(自动: 自定义)"
+func settingsIndexByKey(key string) int {
+	for i, item := range settingsSchema {
+		if item.key == key {
+			return i
+		}
+	}
+	return 0
+}
+
+func (a *App) focusSettingsKey(key string) {
+	idx := settingsIndexByKey(key)
+	a.settingsIdx = idx
+	maxScroll := maxInt(0, len(settingsSchema)-settingsVisibleRows)
+	if idx < a.settingsScroll {
+		a.settingsScroll = idx
+	} else if idx >= a.settingsScroll+settingsVisibleRows {
+		a.settingsScroll = minInt(maxScroll, maxInt(0, idx-1))
+	}
+	if a.settingsScroll > maxScroll {
+		a.settingsScroll = maxScroll
+	}
+	if a.settingsScroll < 0 {
+		a.settingsScroll = 0
+	}
+	a.dirty = true
+}
+
+func (a *App) installProxySummary() string {
+	if a.cfg.HTTPProxyEnabled && strings.TrimSpace(a.cfg.HTTPProxy) != "" {
+		return "代理: " + config.MaskProxyURL(a.cfg.HTTPProxy)
+	}
+	return "代理: 关"
+}
+
+func (a *App) toggleHTTPProxy() {
+	if a.cfg.HTTPProxyEnabled {
+		a.cfg.HTTPProxyEnabled = false
+		a.saveConfig()
+		return
+	}
+	raw := strings.TrimSpace(a.cfg.HTTPProxy)
+	if raw == "" {
+		a.focusSettingsKey("http_proxy")
+		a.settingsInput.SetValue("")
+		a.settingsEditing = true
+		a.setStatus("请先设置代理地址")
+		return
+	}
+	normalized, err := config.NormalizeHTTPProxy(raw)
+	if err != nil {
+		a.setError(err.Error())
+		return
+	}
+	a.cfg.HTTPProxy = normalized
+	a.cfg.HTTPProxyEnabled = true
+	a.saveConfig()
+}
+
+var settingsSchema []settingItem
+
+func init() {
+	settingsSchema = []settingItem{
+		{
+			key:   "orca_bin",
+			label: "Orca CLI",
+			display: func(a *App) string {
+				if a.cfg.OrcaBin != "" {
+					return a.cfg.OrcaBin
 				}
-			}
-			return "(自动探测)"
+				if a.hasResolved {
+					switch a.resolution.Source {
+					case orca.SourceGlobal:
+						return "(自动: 全局)"
+					case orca.SourceManaged:
+						return "(自动: 托管)"
+					case orca.SourceCustom:
+						return "(自动: 自定义)"
+					}
+				}
+				return "(自动探测)"
+			},
+			editVal: func(c config.Config) string { return c.OrcaBin },
+			apply:   func(c *config.Config, v string) error { c.OrcaBin = strings.TrimSpace(v); return nil },
 		},
-		editVal: func(c config.Config) string { return c.OrcaBin },
-		apply:   func(c *config.Config, v string) error { c.OrcaBin = strings.TrimSpace(v); return nil },
-	},
-	{
-		key:     "default_env",
-		label:   "默认节点",
-		display: func(a *App) string { return a.cfg.DefaultEnvironment },
-		editVal: func(c config.Config) string { return c.DefaultEnvironment },
-		apply:   func(c *config.Config, v string) error { c.DefaultEnvironment = strings.TrimSpace(v); return nil },
-	},
-	{
-		key:   "font_path",
-		label: "字体路径",
-		display: func(a *App) string {
-			if a.cfg.FontPath == "" {
-				return "(自动 Noto CJK / 系统)"
-			}
-			return a.cfg.FontPath
+		{
+			key:     "default_env",
+			label:   "默认节点",
+			display: func(a *App) string { return a.cfg.DefaultEnvironment },
+			editVal: func(c config.Config) string { return c.DefaultEnvironment },
+			apply:   func(c *config.Config, v string) error { c.DefaultEnvironment = strings.TrimSpace(v); return nil },
 		},
-		editVal: func(c config.Config) string { return c.FontPath },
-		apply:   func(c *config.Config, v string) error { c.FontPath = strings.TrimSpace(v); return nil },
-	},
-	{
-		key:     "font_size",
-		label:   "字号 (px)",
-		display: func(a *App) string { return strconv.Itoa(a.cfg.FontSize) + " px" },
-		step:    func(c *config.Config, d int) { c.FontSize += d },
-	},
-	{
-		key:     "wait_timeout",
-		label:   "等待超时",
-		display: func(a *App) string { return strconv.Itoa(a.cfg.WaitTimeoutSec) + " 秒" },
-		step:    func(c *config.Config, d int) { c.WaitTimeoutSec += d * 15 },
-	},
-	{
-		key:     "preview_scale",
-		label:   "预览缩放",
-		display: func(a *App) string { return strconv.Itoa(a.cfg.PreviewScale) + "x" },
-		step:    func(c *config.Config, d int) { c.PreviewScale += d },
-	},
-	{
-		key:     "release_base_url",
-		label:   "下载镜像源",
-		display: func(a *App) string { return a.cfg.OrcaReleaseBaseURL },
-		editVal: func(c config.Config) string { return c.OrcaReleaseBaseURL },
-		apply: func(c *config.Config, v string) error {
-			c.OrcaReleaseBaseURL = config.NormalizeReleaseBaseURL(v)
-			return nil
+		{
+			key:   "font_path",
+			label: "字体路径",
+			display: func(a *App) string {
+				if a.cfg.FontPath == "" {
+					return "(自动 Noto CJK / 系统)"
+				}
+				return a.cfg.FontPath
+			},
+			editVal: func(c config.Config) string { return c.FontPath },
+			apply:   func(c *config.Config, v string) error { c.FontPath = strings.TrimSpace(v); return nil },
 		},
-	},
-	{
-		key:   "update_managed",
-		label: "更新托管 CLI",
-		display: func(a *App) string {
-			if a.provisioner == nil {
-				return "(Demo 模式)"
-			}
-			if !a.resolution.CanAutoInstall {
-				return "(当前平台不支持)"
-			}
-			if a.resolution.ManagedInstalled {
-				return "[Enter 更新/重装]"
-			}
-			return "[Enter 安装托管版]"
+		{
+			key:     "font_size",
+			label:   "字号 (px)",
+			display: func(a *App) string { return strconv.Itoa(a.cfg.FontSize) + " px" },
+			step:    func(c *config.Config, d int) { c.FontSize += d },
 		},
-		action: "update_managed",
-	},
-	{
-		key:   "uninstall_managed",
-		label: "卸载托管 CLI",
-		display: func(a *App) string {
-			if a.uninstalling {
-				return "(卸载中...)"
-			}
-			if a.provisioner == nil || !a.resolution.ManagedInstalled {
-				return "(未安装托管副本)"
-			}
-			return "[Enter 卸载副本]"
+		{
+			key:     "wait_timeout",
+			label:   "等待超时",
+			display: func(a *App) string { return strconv.Itoa(a.cfg.WaitTimeoutSec) + " 秒" },
+			step:    func(c *config.Config, d int) { c.WaitTimeoutSec += d * 15 },
 		},
-		action: "uninstall_managed",
-	},
+		{
+			key:     "preview_scale",
+			label:   "预览缩放",
+			display: func(a *App) string { return strconv.Itoa(a.cfg.PreviewScale) + "x" },
+			step:    func(c *config.Config, d int) { c.PreviewScale += d },
+		},
+		{
+			key:     "release_base_url",
+			label:   "下载镜像源",
+			display: func(a *App) string { return a.cfg.OrcaReleaseBaseURL },
+			editVal: func(c config.Config) string { return c.OrcaReleaseBaseURL },
+			apply: func(c *config.Config, v string) error {
+				c.OrcaReleaseBaseURL = config.NormalizeReleaseBaseURL(v)
+				return nil
+			},
+		},
+		{
+			key:   "http_proxy_enabled",
+			label: "HTTP 代理",
+			display: func(a *App) string {
+				if a.cfg.HTTPProxyEnabled {
+					return "开"
+				}
+				return "关"
+			},
+			toggle: (*App).toggleHTTPProxy,
+		},
+		{
+			key:   "http_proxy",
+			label: "代理地址",
+			display: func(a *App) string {
+				if strings.TrimSpace(a.cfg.HTTPProxy) == "" {
+					return "(未设置)"
+				}
+				return config.MaskProxyURL(a.cfg.HTTPProxy)
+			},
+			editVal: func(c config.Config) string { return c.HTTPProxy },
+			apply: func(c *config.Config, v string) error {
+				normalized, err := config.NormalizeHTTPProxy(v)
+				if err != nil {
+					return err
+				}
+				c.HTTPProxy = normalized
+				if normalized == "" {
+					c.HTTPProxyEnabled = false
+				}
+				return nil
+			},
+		},
+		{
+			key:   "update_managed",
+			label: "更新托管 CLI",
+			display: func(a *App) string {
+				if a.provisioner == nil {
+					return "(Demo 模式)"
+				}
+				if !a.resolution.CanAutoInstall {
+					return "(当前平台不支持)"
+				}
+				if a.resolution.ManagedInstalled {
+					return "[Enter 更新/重装]"
+				}
+				return "[Enter 安装托管版]"
+			},
+			action: "update_managed",
+		},
+		{
+			key:   "uninstall_managed",
+			label: "卸载托管 CLI",
+			display: func(a *App) string {
+				if a.uninstalling {
+					return "(卸载中...)"
+				}
+				if a.provisioner == nil || !a.resolution.ManagedInstalled {
+					return "(未安装托管副本)"
+				}
+				return "[Enter 卸载副本]"
+			},
+			action: "uninstall_managed",
+		},
+	}
 }
 
 func (a *App) handleSettingsKey(ctx context.Context, k input.KeyEvent) {
@@ -1776,12 +1891,27 @@ func (a *App) handleSettingsKey(ctx context.Context, k input.KeyEvent) {
 		case input.KeyEnter:
 			item := settingsSchema[a.settingsIdx]
 			if item.apply != nil {
-				_ = item.apply(&a.cfg, a.settingsInput.Value())
+				wasProxyEnabled := a.cfg.HTTPProxyEnabled
+				nextCfg := a.cfg
+				if err := item.apply(&nextCfg, a.settingsInput.Value()); err != nil {
+					a.settingsEditing = false
+					a.setError(err.Error())
+					return
+				}
+				a.cfg = nextCfg
+				a.settingsEditing = false
+				if item.key == "http_proxy" && wasProxyEnabled && a.cfg.HTTPProxy == "" {
+					if a.saveConfig() {
+						a.setStatus("已清空代理地址并关闭代理")
+					}
+					return
+				}
 				a.saveConfig()
 				if item.key == "orca_bin" && a.provisioner != nil {
 					a.explicitBin = false
 					a.startReprobe(ctx)
 				}
+				return
 			}
 			a.settingsEditing = false
 			a.dirty = true
@@ -1794,8 +1924,7 @@ func (a *App) handleSettingsKey(ctx context.Context, k input.KeyEvent) {
 	}
 
 	if k.Code == input.KeyEscape {
-		a.view = a.prevView
-		a.dirty = true
+		a.closeSettings()
 		return
 	}
 	if k.Code == input.KeyTab {
@@ -1847,7 +1976,9 @@ func (a *App) handleSettingsKey(ctx context.Context, k input.KeyEvent) {
 		}
 	case input.KeyLeft:
 		item := settingsSchema[a.settingsIdx]
-		if item.step != nil {
+		if item.toggle != nil {
+			item.toggle(a)
+		} else if item.step != nil {
 			item.step(&a.cfg, -1)
 			a.saveConfig()
 		} else {
@@ -1856,7 +1987,9 @@ func (a *App) handleSettingsKey(ctx context.Context, k input.KeyEvent) {
 		}
 	case input.KeyRight:
 		item := settingsSchema[a.settingsIdx]
-		if item.step != nil {
+		if item.toggle != nil {
+			item.toggle(a)
+		} else if item.step != nil {
 			item.step(&a.cfg, 1)
 			a.saveConfig()
 		} else {
@@ -1867,6 +2000,10 @@ func (a *App) handleSettingsKey(ctx context.Context, k input.KeyEvent) {
 		item := settingsSchema[a.settingsIdx]
 		if item.action != "" {
 			a.handleSettingsAction(ctx, item.action)
+			return
+		}
+		if item.toggle != nil {
+			item.toggle(a)
 			return
 		}
 		if item.step != nil {
@@ -1881,6 +2018,8 @@ func (a *App) handleSettingsKey(ctx context.Context, k input.KeyEvent) {
 			}
 			a.settingsInput.SetValue(cur)
 			a.settingsEditing = true
+			a.statusError = false
+			a.statusText = ""
 			a.dirty = true
 		}
 	}
@@ -1912,18 +2051,19 @@ func (a *App) handleSettingsAction(ctx context.Context, action string) {
 	}
 }
 
-func (a *App) saveConfig() {
+func (a *App) saveConfig() bool {
 	a.cfg.Normalize()
 	if a.cfgPath != "" {
 		if err := config.Save(a.cfgPath, a.cfg); err != nil {
 			a.setError("保存配置失败: " + err.Error())
-			return
+			return false
 		}
 	}
 	if a.onReloadFn != nil {
 		a.onReloadFn(a.cfg)
 	}
 	a.setStatus("配置已保存")
+	return true
 }
 
 func (a *App) setStatus(msg string) {

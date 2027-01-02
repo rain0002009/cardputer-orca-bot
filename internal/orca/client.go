@@ -24,7 +24,7 @@ func NewClient(bin string, runner CommandRunner) *Client {
 		bin = "orca"
 	}
 	if runner == nil {
-		runner = ExecRunner{}
+		runner = NewExecRunner()
 	}
 	return &Client{
 		bin:    bin,
@@ -37,7 +37,7 @@ func NewClient(bin string, runner CommandRunner) *Client {
 // returns an error instead of executing bare "orca" (ADR-0001).
 func NewUnboundClient(runner CommandRunner) *Client {
 	if runner == nil {
-		runner = ExecRunner{}
+		runner = NewExecRunner()
 	}
 	return &Client{
 		allowUnbound: true,

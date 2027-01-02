@@ -40,7 +40,7 @@ func RenderScreenshots(outDir string, fontPath string) ([]string, error) {
 	if err := app.OpenSelectedChatSync(ctx); err != nil {
 		return nil, err
 	}
-	app.chatInput.SetValue("请汇报 easePi 当前运行状态")
+	app.chatInput.SetValue("请汇报 OpsBot 当前运行状态")
 	app.Render(canvas)
 	p2 := filepath.Join(outDir, "02_chat.png")
 	if err := canvas.SavePNG(p2); err != nil {

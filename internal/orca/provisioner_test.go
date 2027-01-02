@@ -6,16 +6,23 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type funcRunner struct {
@@ -1244,4 +1251,384 @@ func TestExtractTarGzTypeRegPreExistingSymlinkAndHardlinkParentSafety(t *testing
 			t.Fatalf("expected directory overwrite error, got %v", err)
 		}
 	})
+}
+
+func newDualProxyOriginServers(t *testing.T, archiveName string, archiveBytes []byte, archiveSHA string, requiredAuth string) (originSrv *httptest.Server, proxySrv *httptest.Server, proxyPaths func() []string, originHits *atomic.Int32) {
+	t.Helper()
+
+	originHits = &atomic.Int32{}
+	originSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originHits.Add(1)
+		switch r.URL.Path {
+		case "/" + ChecksumsFilename:
+			_, _ = fmt.Fprintf(w, "%s  %s\n", archiveSHA, archiveName)
+		case "/" + archiveName:
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(archiveBytes)))
+			_, _ = w.Write(archiveBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+
+	var mu sync.Mutex
+	var recorded []string
+
+	proxySrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requiredAuth != "" {
+			wantHeader := "Basic " + base64.StdEncoding.EncodeToString([]byte(requiredAuth))
+			if r.Header.Get("Proxy-Authorization") != wantHeader {
+				w.Header().Set("Proxy-Authenticate", `Basic realm="test-proxy"`)
+				http.Error(w, "proxy auth required", http.StatusProxyAuthRequired)
+				return
+			}
+		}
+
+		mu.Lock()
+		recorded = append(recorded, r.URL.Path)
+		mu.Unlock()
+
+		// Forward the proxied HTTP request to the real origin release httptest server.
+		forwardReq, err := http.NewRequestWithContext(r.Context(), r.Method, originSrv.URL+r.URL.Path, nil)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		resp, err := originSrv.Client().Do(forwardReq)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+
+		for k, vals := range resp.Header {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+
+	proxyPaths = func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), recorded...)
+	}
+	return originSrv, proxySrv, proxyPaths, originHits
+}
+
+func newTestSmokeRunner() *funcRunner {
+	return &funcRunner{
+		fn: func(ctx context.Context, name string, args ...string) ([]byte, []byte, int, error) {
+			if len(args) == 1 && args[0] == "--version" && strings.HasSuffix(filepath.ToSlash(name), "/bin/orca-ide") {
+				return []byte("orca-ide 1.6.0-proxy\n"), nil, 0, nil
+			}
+			return nil, []byte("unexpected"), 1, nil
+		},
+	}
+}
+
+func setEnvUpperClearLower(t *testing.T, upperKey, value string) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		t.Setenv(strings.ToLower(upperKey), "")
+	}
+	t.Setenv(upperKey, value)
+}
+
+func TestInstallGlobalHTTPProxyPolicy(t *testing.T) {
+	ctx := context.Background()
+	archiveName := "orca-server-linux-arm64.tar.gz"
+	archiveBytes, archiveSHA := buildTestTarGz(t, []tarEntry{
+		{name: "orca-top/bin/orca-ide", body: []byte("#!/bin/sh\necho 1.6.0-proxy\n"), mode: 0o755},
+	})
+
+	t.Run("disabled proxy follows environment HTTP_PROXY", func(t *testing.T) {
+		originSrv, proxySrv, proxyPaths, originHits := newDualProxyOriginServers(t, archiveName, archiveBytes, archiveSHA, "")
+		defer originSrv.Close()
+		defer proxySrv.Close()
+
+		setEnvUpperClearLower(t, "HTTP_PROXY", proxySrv.URL)
+		setEnvUpperClearLower(t, "NO_PROXY", "")
+
+		root := t.TempDir()
+		p := &DefaultProvisioner{
+			GOOS:       "linux",
+			GOARCH:     "arm64",
+			HomeDir:    filepath.Join(root, "home"),
+			ManagedDir: filepath.Join(root, "managed"),
+			Runner:     newTestSmokeRunner(),
+		}
+
+		res, err := p.Install(ctx, InstallOptions{
+			ReleaseBaseURL:   "http://releases.example.test",
+			HTTPProxyEnabled: false,
+			HTTPProxy:        "http://127.0.0.1:1", // ignored because disabled
+		}, nil)
+		if err != nil {
+			t.Fatalf("Install with disabled proxy following env HTTP_PROXY failed: %v", err)
+		}
+		if res.Source != SourceManaged || res.Version != "orca-ide 1.6.0-proxy" {
+			t.Fatalf("unexpected resolution: %+v", res)
+		}
+		gotPaths := proxyPaths()
+		if len(gotPaths) != 2 || gotPaths[0] != "/"+ChecksumsFilename || gotPaths[1] != "/"+archiveName {
+			t.Fatalf("expected checksums + archive via env proxy, got %v", gotPaths)
+		}
+		if originHits.Load() != 2 {
+			t.Fatalf("origin hits = %d, want 2", originHits.Load())
+		}
+	})
+
+	t.Run("enabled proxy routes checksums and archive with Basic Auth and bare host:port", func(t *testing.T) {
+		originSrv, proxySrv, proxyPaths, originHits := newDualProxyOriginServers(t, archiveName, archiveBytes, archiveSHA, "alice:s3cr3tPass")
+		defer originSrv.Close()
+		defer proxySrv.Close()
+
+		// Clear env proxy to prove routing comes strictly from InstallOptions.
+		setEnvUpperClearLower(t, "HTTP_PROXY", "")
+		setEnvUpperClearLower(t, "NO_PROXY", "")
+
+		parsedProxy, err := url.Parse(proxySrv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Pass bare user:pass@host:port to verify normalization too.
+		bareAuthProxy := "alice:s3cr3tPass@" + parsedProxy.Host
+
+		root := t.TempDir()
+		p := &DefaultProvisioner{
+			GOOS:       "linux",
+			GOARCH:     "arm64",
+			HomeDir:    filepath.Join(root, "home"),
+			ManagedDir: filepath.Join(root, "managed"),
+			Runner:     newTestSmokeRunner(),
+		}
+
+		res, err := p.Install(ctx, InstallOptions{
+			ReleaseBaseURL:   "http://releases.example.test",
+			HTTPProxyEnabled: true,
+			HTTPProxy:        bareAuthProxy,
+		}, nil)
+		if err != nil {
+			t.Fatalf("Install via authenticated proxy failed: %v", err)
+		}
+		if res.Source != SourceManaged || res.Version != "orca-ide 1.6.0-proxy" {
+			t.Fatalf("unexpected resolution: %+v", res)
+		}
+		gotPaths := proxyPaths()
+		if len(gotPaths) != 2 || gotPaths[0] != "/"+ChecksumsFilename || gotPaths[1] != "/"+archiveName {
+			t.Fatalf("expected checksums + archive via authenticated proxy, got %v", gotPaths)
+		}
+		if originHits.Load() != 2 {
+			t.Fatalf("origin hits = %d, want 2", originHits.Load())
+		}
+	})
+
+	t.Run("enabled proxy automatically bypasses loopback NO_PROXY hosts", func(t *testing.T) {
+		originSrv, proxySrv, proxyPaths, originHits := newDualProxyOriginServers(t, archiveName, archiveBytes, archiveSHA, "")
+		defer originSrv.Close()
+		defer proxySrv.Close()
+
+		setEnvUpperClearLower(t, "NO_PROXY", "internal.corp")
+
+		root := t.TempDir()
+		p := &DefaultProvisioner{
+			GOOS:       "linux",
+			GOARCH:     "arm64",
+			HomeDir:    filepath.Join(root, "home"),
+			ManagedDir: filepath.Join(root, "managed"),
+			Runner:     newTestSmokeRunner(),
+		}
+
+		// originSrv.URL is http://127.0.0.1:<port>, which must bypass the enabled proxy.
+		res, err := p.Install(ctx, InstallOptions{
+			ReleaseBaseURL:   originSrv.URL,
+			HTTPProxyEnabled: true,
+			HTTPProxy:        proxySrv.URL,
+		}, nil)
+		if err != nil {
+			t.Fatalf("Install against loopback origin with enabled proxy failed: %v", err)
+		}
+		if res.Source != SourceManaged {
+			t.Fatalf("unexpected resolution: %+v", res)
+		}
+		if got := proxyPaths(); len(got) != 0 {
+			t.Fatalf("loopback origin should bypass proxy, but proxy received: %v", got)
+		}
+		if originHits.Load() != 2 {
+			t.Fatalf("origin hits = %d, want 2 direct hits", originHits.Load())
+		}
+	})
+
+	t.Run("unreachable proxy fails explicitly without falling back to direct and masks password", func(t *testing.T) {
+		originSrv, _, _, originHits := newDualProxyOriginServers(t, archiveName, archiveBytes, archiveSHA, "")
+		defer originSrv.Close()
+
+		// Reserve and immediately close a local TCP port to guarantee an unreachable proxy address.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		closedAddr := ln.Addr().String()
+		_ = ln.Close()
+
+		originParsed, err := url.Parse(originSrv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Custom transport whose DialContext would successfully route releases.example.test
+		// to originSrv if direct fallback ever happened, and verifies custom transport preservation.
+		var dialedAddrs []string
+		var dialMu sync.Mutex
+		customTransport := &http.Transport{
+			ResponseHeaderTimeout: 5 * time.Second,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				dialMu.Lock()
+				dialedAddrs = append(dialedAddrs, addr)
+				dialMu.Unlock()
+				if strings.HasPrefix(addr, "releases.example.test:") {
+					return (&net.Dialer{}).DialContext(ctx, network, originParsed.Host)
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, addr)
+			},
+		}
+		customClient := &http.Client{Transport: customTransport}
+
+		setEnvUpperClearLower(t, "NO_PROXY", "")
+
+		root := t.TempDir()
+		managedDir := filepath.Join(root, "managed")
+		p := &DefaultProvisioner{
+			GOOS:       "linux",
+			GOARCH:     "arm64",
+			HomeDir:    filepath.Join(root, "home"),
+			ManagedDir: managedDir,
+			HTTPClient: customClient,
+			Runner:     newTestSmokeRunner(),
+		}
+
+		_, err = p.Install(ctx, InstallOptions{
+			ReleaseBaseURL:   "http://releases.example.test",
+			HTTPProxyEnabled: true,
+			HTTPProxy:        "http://bob:verySecretPw99@" + closedAddr,
+		}, nil)
+		if err == nil {
+			t.Fatal("expected error when proxy is unreachable, got nil (possible silent direct fallback!)")
+		}
+		if originHits.Load() != 0 {
+			t.Fatalf("unreachable proxy fell back to direct origin (%d hits)", originHits.Load())
+		}
+		if strings.Contains(err.Error(), "verySecretPw99") {
+			t.Fatalf("unreachable proxy error leaked password: %v", err)
+		}
+		if !strings.Contains(err.Error(), "http://bob:***@"+closedAddr) {
+			t.Fatalf("expected error to mention masked proxy URL, got: %v", err)
+		}
+		// Custom DialContext must have been preserved on the cloned transport and dialed closedAddr.
+		dialMu.Lock()
+		dialedCopy := append([]string(nil), dialedAddrs...)
+		dialMu.Unlock()
+		if len(dialedCopy) == 0 || dialedCopy[0] != closedAddr {
+			t.Fatalf("expected cloned custom transport DialContext to dial %s, got %v", closedAddr, dialedCopy)
+		}
+		// Original customTransport.Proxy must remain unmutated (nil).
+		if customTransport.Proxy != nil {
+			t.Fatalf("Install mutated caller's original HTTPClient Transport.Proxy")
+		}
+		assertNoStagingDirs(t, managedDir)
+	})
+
+	t.Run("invalid enabled proxy fails fast with masked password before staging or network", func(t *testing.T) {
+		root := t.TempDir()
+		managedDir := filepath.Join(root, "managed")
+		p := &DefaultProvisioner{
+			GOOS:       "linux",
+			GOARCH:     "arm64",
+			HomeDir:    filepath.Join(root, "home"),
+			ManagedDir: managedDir,
+			Runner:     newTestSmokeRunner(),
+		}
+
+		_, err := p.Install(ctx, InstallOptions{
+			ReleaseBaseURL:   "http://releases.example.test",
+			HTTPProxyEnabled: true,
+			HTTPProxy:        "socks5://alice:hiddenSecret42@127.0.0.1:1080",
+		}, nil)
+		if err == nil {
+			t.Fatal("expected error for invalid socks5 proxy, got nil")
+		}
+		if strings.Contains(err.Error(), "hiddenSecret42") {
+			t.Fatalf("invalid proxy error leaked password: %v", err)
+		}
+		if !strings.Contains(err.Error(), "socks5://alice:***@127.0.0.1:1080") {
+			t.Fatalf("invalid proxy error should contain masked proxy URL, got: %v", err)
+		}
+		if _, statErr := os.Stat(managedDir); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("invalid proxy should fail before creating managedDir, statErr=%v", statErr)
+		}
+
+		// Empty enabled proxy also fails fast.
+		_, err = p.Install(ctx, InstallOptions{
+			ReleaseBaseURL:   "http://releases.example.test",
+			HTTPProxyEnabled: true,
+			HTTPProxy:        "   ",
+		}, nil)
+		if err == nil {
+			t.Fatal("expected error for empty enabled proxy, got nil")
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type errReadCloser struct {
+	err error
+}
+
+func (e errReadCloser) Read([]byte) (int, error) { return 0, e.err }
+func (e errReadCloser) Close() error             { return nil }
+
+func TestDownloadArchiveSanitizesStreamReadErrors(t *testing.T) {
+	const rawProxy = "http://alice:streamSecret77@10.0.0.5:8080"
+	const maskedProxy = "http://alice:***@10.0.0.5:8080"
+
+	httpCfg := installHTTPConfig{
+		client: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: 1024,
+					Body: errReadCloser{
+						err: errors.New("proxy tunnel reset via " + rawProxy + ": unexpected EOF"),
+					},
+				}, nil
+			}),
+		},
+		rawProxy:    rawProxy,
+		maskedProxy: maskedProxy,
+	}
+
+	p := &DefaultProvisioner{
+		GOOS:       "linux",
+		GOARCH:     "arm64",
+		HomeDir:    t.TempDir(),
+		ManagedDir: filepath.Join(t.TempDir(), "managed"),
+	}
+	dest := filepath.Join(t.TempDir(), "archive.tar.gz")
+	_, _, _, err := p.downloadArchive(context.Background(), httpCfg, "http://releases.example.test/orca.tar.gz", dest, nil)
+	if err == nil {
+		t.Fatal("expected stream read error, got nil")
+	}
+	if strings.Contains(err.Error(), "streamSecret77") {
+		t.Fatalf("downloadArchive leaked proxy password on stream read error: %v", err)
+	}
+	if !strings.Contains(err.Error(), maskedProxy) {
+		t.Fatalf("expected masked proxy URL in stream read error, got: %v", err)
+	}
 }

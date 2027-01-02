@@ -292,6 +292,23 @@ func runeEvent(r rune) input.Event {
 	return input.Event{Kind: input.EventKey, Key: input.KeyEvent{Code: input.KeyRune, Rune: r}}
 }
 
+func moveToSettingKey(t *testing.T, ctx context.Context, app *App, key string) {
+	t.Helper()
+	target := settingsIndexByKey(key)
+	if settingsSchema[target].key != key {
+		t.Fatalf("unknown settings key %q", key)
+	}
+	for app.settingsIdx < target {
+		app.HandleEvent(ctx, keyEvent(input.KeyDown))
+	}
+	for app.settingsIdx > target {
+		app.HandleEvent(ctx, keyEvent(input.KeyUp))
+	}
+	if app.settingsIdx != target {
+		t.Fatalf("settingsIdx = %d, want %d (%s)", app.settingsIdx, target, key)
+	}
+}
+
 func TestInstallFlowZeroRemoteEnvsRoutesToPairAndUnpairedHome(t *testing.T) {
 	ctx := context.Background()
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
@@ -409,17 +426,17 @@ func TestInstallFlowWithExistingRemoteEnvsSelectsFirstRemote(t *testing.T) {
 	svc := &fakeService{
 		envs: []orca.Environment{
 			{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true},
-			{ID: "e1", Name: "easepi-ubuntu2", HostPlatform: "linux"},
+			{ID: "e1", Name: "my-server", HostPlatform: "linux"},
 			{ID: "e2", Name: "office-mac", HostPlatform: "darwin"},
 		},
 		botErrEn: map[string]error{
 			"local": errors.New("no local runtime"),
 		},
 		botsByEn: map[string][]orca.Bot{
-			"easepi-ubuntu2": {{Name: "ops-bot", Agent: "claude"}},
+			"my-server": {{Name: "ops-bot", Agent: "claude"}},
 		},
 		chats: map[string][]orca.Chat{
-			"easepi-ubuntu2/ops-bot": {{ID: "c1", Title: "Home", Home: true}},
+			"my-server/ops-bot": {{ID: "c1", Title: "Home", Home: true}},
 		},
 	}
 
@@ -451,8 +468,8 @@ func TestInstallFlowWithExistingRemoteEnvsSelectsFirstRemote(t *testing.T) {
 	if app.View() != ViewHome {
 		t.Fatalf("view = %v, want ViewHome", app.View())
 	}
-	if app.CurrentEnv() != "easepi-ubuntu2" {
-		t.Fatalf("CurrentEnv = %q, want easepi-ubuntu2", app.CurrentEnv())
+	if app.CurrentEnv() != "my-server" {
+		t.Fatalf("CurrentEnv = %q, want my-server", app.CurrentEnv())
 	}
 	if len(app.items) != 1 || app.items[0].BotName != "ops-bot" {
 		t.Fatalf("unexpected items loaded: %+v", app.items)
@@ -559,14 +576,15 @@ func TestInstallCancelRetryAndMirrorEditFromInstallView(t *testing.T) {
 	app.StartInitialLoad(ctx)
 	waitAsyncKind(t, app, "resolve_missing")
 
-	// Open Settings directly from ViewInstall using '7' and edit mirror URL (index 6)
+	// Open Settings directly from ViewInstall using '7' (auto-focuses HTTP proxy), then move to mirror URL
 	app.HandleEvent(ctx, runeEvent('7'))
 	if app.View() != ViewSettings || app.settingsTab != 0 {
 		t.Fatalf("expected ViewSettings tab 0, got view=%v tab=%d", app.View(), app.settingsTab)
 	}
-	for i := 0; i < 6; i++ {
-		app.HandleEvent(ctx, keyEvent(input.KeyDown))
+	if settingsSchema[app.settingsIdx].key != "http_proxy_enabled" {
+		t.Fatalf("expected 7 from ViewInstall to auto-focus http_proxy_enabled, got %q", settingsSchema[app.settingsIdx].key)
 	}
+	moveToSettingKey(t, ctx, app, "release_base_url")
 	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
 	if !app.settingsEditing {
 		t.Fatal("expected settingsEditing=true on mirror URL item")
@@ -670,11 +688,12 @@ func TestInstallUnsupportedPlatformNoticeAndCustomBinReprobe(t *testing.T) {
 		t.Fatalf("expected 0 install calls on unsupported platform, got %d (mode=%v)", calls, app.installMode)
 	}
 
-	// Open Settings ('s'), configure custom Orca CLI (index 0), re-probe succeeds -> ESC goes to ViewHome
+	// Open Settings ('s'), move to custom Orca CLI (orca_bin), re-probe succeeds -> ESC goes to ViewHome
 	app.HandleEvent(ctx, runeEvent('s'))
 	if app.View() != ViewSettings {
 		t.Fatalf("expected ViewSettings, got %v", app.View())
 	}
+	moveToSettingKey(t, ctx, app, "orca_bin")
 	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
 	app.settingsInput.SetValue(`C:\tools\orca.exe`)
 	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
@@ -752,13 +771,11 @@ func TestSettingsUpdateManagedSuccessAndFailureRollback(t *testing.T) {
 	app.StartInitialLoad(ctx)
 	waitAsyncKind(t, app, "init")
 
-	// Open Settings and scroll to item 7 ("更新托管 CLI")
+	// Open Settings and scroll to "更新托管 CLI"
 	app.HandleEvent(ctx, runeEvent('7'))
-	for i := 0; i < 7; i++ {
-		app.HandleEvent(ctx, keyEvent(input.KeyDown))
-	}
-	if app.settingsIdx != 7 {
-		t.Fatalf("settingsIdx = %d, want 7", app.settingsIdx)
+	moveToSettingKey(t, ctx, app, "update_managed")
+	if settingsSchema[app.settingsIdx].key != "update_managed" {
+		t.Fatalf("settingsIdx = %d (%q), want update_managed", app.settingsIdx, settingsSchema[app.settingsIdx].key)
 	}
 
 	// Render scrolled Settings to ensure scroll offset updates cleanly
@@ -832,9 +849,7 @@ func TestSettingsUninstallGlobalNoOpConfirmAndReprobe(t *testing.T) {
 		waitAsyncKind(t, app, "init")
 
 		app.HandleEvent(ctx, runeEvent('7'))
-		for i := 0; i < 8; i++ {
-			app.HandleEvent(ctx, keyEvent(input.KeyDown))
-		}
+		moveToSettingKey(t, ctx, app, "uninstall_managed")
 		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
 		if app.uninstallConfirm {
 			t.Fatal("uninstallConfirm should NOT open when no managed copy is installed")
@@ -904,9 +919,7 @@ func TestSettingsUninstallGlobalNoOpConfirmAndReprobe(t *testing.T) {
 		waitAsyncKind(t, app, "init")
 
 		app.HandleEvent(ctx, runeEvent('7'))
-		for i := 0; i < 8; i++ {
-			app.HandleEvent(ctx, keyEvent(input.KeyDown))
-		}
+		moveToSettingKey(t, ctx, app, "uninstall_managed")
 
 		// First Enter opens secondary confirmation
 		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
@@ -985,9 +998,7 @@ func TestSettingsUninstallGlobalNoOpConfirmAndReprobe(t *testing.T) {
 		waitAsyncKind(t, app, "init")
 
 		app.HandleEvent(ctx, runeEvent('7'))
-		for i := 0; i < 8; i++ {
-			app.HandleEvent(ctx, keyEvent(input.KeyDown))
-		}
+		moveToSettingKey(t, ctx, app, "uninstall_managed")
 		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
 		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
 		waitAsyncKind(t, app, "uninstall_done")
@@ -1300,9 +1311,7 @@ func TestReprobeAndUninstallSurfaceLoadAndResolveErrors(t *testing.T) {
 		waitAsyncKind(t, app, "init")
 
 		app.HandleEvent(ctx, runeEvent('7'))
-		for i := 0; i < 8; i++ {
-			app.HandleEvent(ctx, keyEvent(input.KeyDown))
-		}
+		moveToSettingKey(t, ctx, app, "uninstall_managed")
 		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
 		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
 		waitAsyncKind(t, app, "uninstall_done")
@@ -1358,9 +1367,7 @@ func TestReprobeAndUninstallSurfaceLoadAndResolveErrors(t *testing.T) {
 		waitAsyncKind(t, app, "init")
 
 		app.HandleEvent(ctx, runeEvent('7'))
-		for i := 0; i < 8; i++ {
-			app.HandleEvent(ctx, keyEvent(input.KeyDown))
-		}
+		moveToSettingKey(t, ctx, app, "uninstall_managed")
 		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
 		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
 		waitAsyncKind(t, app, "uninstall_done")
@@ -1413,4 +1420,391 @@ func TestActiveLocalRuntimeWithZeroBotsStaysOnLocal(t *testing.T) {
 	if len(app.items) != 0 || app.statusError {
 		t.Fatalf("expected 0 items without error on healthy local env, got items=%d statusError=%v status=%q", len(app.items), app.statusError, app.statusText)
 	}
+}
+
+func TestHTTPProxySettingsInstallGuideAndLiveReload(t *testing.T) {
+	ctx := context.Background()
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cfg := config.Default()
+	font := render.NewBuiltinFont()
+
+	svc := &fakeService{
+		envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}},
+	}
+	const managedBin = "/home/user/.local/share/cardputer-orca-bot/orca/current/bin/orca-ide"
+	prov := &fakeProvisioner{
+		resolveFn: func(ctx context.Context, configuredBin string, explicitOverride bool) (orca.Resolution, error) {
+			return orca.Resolution{
+				Source:         orca.SourceNone,
+				ManagedPath:    managedBin,
+				CanAutoInstall: true,
+			}, nil
+		},
+		installFn: func(ctx context.Context, opts orca.InstallOptions, onProgress func(orca.InstallProgress)) (orca.Resolution, error) {
+			return orca.Resolution{
+				Source:           orca.SourceManaged,
+				BinPath:          managedBin,
+				Version:          "orca-ide 1.4.329",
+				ManagedPath:      managedBin,
+				ManagedInstalled: true,
+				CanAutoInstall:   true,
+			}, nil
+		},
+	}
+
+	var (
+		reloadMu     sync.Mutex
+		reloadEvents []config.Config
+	)
+	app := NewApp(svc, cfg, cfgPath, font)
+	app.SetProvisioner(prov, false, nil)
+	app.SetConfigChangeCallback(func(updated config.Config) {
+		reloadMu.Lock()
+		reloadEvents = append(reloadEvents, updated)
+		reloadMu.Unlock()
+	})
+
+	app.StartInitialLoad(ctx)
+	waitAsyncKind(t, app, "resolve_missing")
+	if app.View() != ViewInstall {
+		t.Fatalf("view = %v, want ViewInstall", app.View())
+	}
+
+	// ViewInstall initially reports proxy OFF and renders cleanly.
+	if got := app.installProxySummary(); got != "代理: 关" {
+		t.Fatalf("installProxySummary() = %q, want %q", got, "代理: 关")
+	}
+	canvas := render.NewCanvas()
+	app.Render(canvas)
+
+	// Pressing '7' from ViewInstall opens Settings and auto-focuses HTTP 代理 with scroll adjusted.
+	app.HandleEvent(ctx, runeEvent('7'))
+	if app.View() != ViewSettings || app.settingsTab != 0 {
+		t.Fatalf("expected ViewSettings tab 0, got view=%v tab=%d", app.View(), app.settingsTab)
+	}
+	proxyToggleIdx := settingsIndexByKey("http_proxy_enabled")
+	proxyAddrIdx := settingsIndexByKey("http_proxy")
+	if app.settingsIdx != proxyToggleIdx {
+		t.Fatalf("settingsIdx = %d, want %d (http_proxy_enabled)", app.settingsIdx, proxyToggleIdx)
+	}
+	if app.settingsIdx < app.settingsScroll || app.settingsIdx >= app.settingsScroll+settingsVisibleRows {
+		t.Fatalf("focused proxy row %d is outside visible window [%d, %d)", app.settingsIdx, app.settingsScroll, app.settingsScroll+settingsVisibleRows)
+	}
+	if settingsSchema[proxyAddrIdx].display(app) != "(未设置)" {
+		t.Fatalf("empty proxy display = %q, want (未设置)", settingsSchema[proxyAddrIdx].display(app))
+	}
+
+	// 1. Toggling HTTP 代理 ON with empty address fails safely, notifies user, moves to 代理地址, and enters edit mode.
+	app.HandleEvent(ctx, keyEvent(input.KeyRight))
+	if app.Config().HTTPProxyEnabled {
+		t.Fatal("HTTPProxyEnabled must stay false when address is empty")
+	}
+	if app.statusText != "请先设置代理地址" || app.statusError {
+		t.Fatalf("status = (%q, err=%v), want (\"请先设置代理地址\", err=false)", app.statusText, app.statusError)
+	}
+	if app.settingsIdx != proxyAddrIdx {
+		t.Fatalf("settingsIdx = %d, want %d (http_proxy)", app.settingsIdx, proxyAddrIdx)
+	}
+	if !app.settingsEditing {
+		t.Fatal("expected settingsEditing=true immediately after toggling empty proxy ON")
+	}
+	if len(reloadEvents) != 0 {
+		t.Fatalf("expected 0 reload callbacks on rejected empty toggle, got %d", len(reloadEvents))
+	}
+
+	// 2. Enter valid bare host:port -> normalizes to http://192.168.1.2:7890, saves config.json, fires callback.
+	app.settingsInput.SetValue("192.168.1.2:7890")
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	if app.settingsEditing {
+		t.Fatal("expected settingsEditing=false after saving valid address")
+	}
+	if app.statusError {
+		t.Fatalf("unexpected statusError after saving valid proxy: %q", app.statusText)
+	}
+	if app.Config().HTTPProxy != "http://192.168.1.2:7890" {
+		t.Fatalf("HTTPProxy = %q, want http://192.168.1.2:7890", app.Config().HTTPProxy)
+	}
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if loaded.HTTPProxy != "http://192.168.1.2:7890" || loaded.HTTPProxyEnabled {
+		t.Fatalf("persisted config = (%v, %q), want (false, http://192.168.1.2:7890)", loaded.HTTPProxyEnabled, loaded.HTTPProxy)
+	}
+	if len(reloadEvents) != 1 || reloadEvents[0].HTTPProxy != "http://192.168.1.2:7890" {
+		t.Fatalf("expected reload callback with normalized proxy, got %+v", reloadEvents)
+	}
+
+	// 3. Invalid proxy address (socks5://...) shows red error, preserves prior valid address, does not save or fire callback.
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	if !app.settingsEditing {
+		t.Fatal("expected settingsEditing=true on Enter")
+	}
+	app.settingsInput.SetValue("socks5://127.0.0.1:1080")
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	if !app.statusError {
+		t.Fatalf("expected statusError=true for invalid socks5 proxy, got status=%q", app.statusText)
+	}
+	if app.Config().HTTPProxy != "http://192.168.1.2:7890" {
+		t.Fatalf("prior valid HTTPProxy was overwritten: got %q", app.Config().HTTPProxy)
+	}
+	loaded, err = config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if loaded.HTTPProxy != "http://192.168.1.2:7890" {
+		t.Fatalf("persisted HTTPProxy was overwritten by invalid value: got %q", loaded.HTTPProxy)
+	}
+	if len(reloadEvents) != 1 {
+		t.Fatalf("expected no reload callback on invalid edit, got %d", len(reloadEvents))
+	}
+
+	// Also ensure invalid credentialed proxy masks password in footer error.
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	app.settingsInput.SetValue("socks5://alice:topsecret@127.0.0.1:1080")
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	if !app.statusError || strings.Contains(app.statusText, "topsecret") || !strings.Contains(app.statusText, "alice:***@") {
+		t.Fatalf("expected masked red error, got err=%v text=%q", app.statusError, app.statusText)
+	}
+
+	// 4. Authenticated proxy masks password in non-editing display & ViewInstall while preserving raw value in config and edit buffer.
+	const rawAuthProxy = "http://alice:s3cr3t@10.0.0.2:8080"
+	const maskedAuthProxy = "http://alice:***@10.0.0.2:8080"
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	app.settingsInput.SetValue(rawAuthProxy)
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	if app.statusError {
+		t.Fatalf("unexpected error saving authenticated proxy: %q", app.statusText)
+	}
+	if app.Config().HTTPProxy != rawAuthProxy {
+		t.Fatalf("raw HTTPProxy = %q, want %q", app.Config().HTTPProxy, rawAuthProxy)
+	}
+	if got := settingsSchema[proxyAddrIdx].display(app); got != maskedAuthProxy {
+		t.Fatalf("masked display = %q, want %q", got, maskedAuthProxy)
+	}
+	if strings.Contains(app.statusText, "s3cr3t") {
+		t.Fatalf("statusText leaked password: %q", app.statusText)
+	}
+	// Opening edit mode loads raw value into edit buffer.
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	if got := app.settingsInput.Value(); got != rawAuthProxy {
+		t.Fatalf("edit buffer = %q, want raw %q", got, rawAuthProxy)
+	}
+	app.HandleEvent(ctx, keyEvent(input.KeyEscape))
+
+	// 5. Toggle HTTP 代理 ON via Enter, OFF via Left (preserving address), and ON again via Right.
+	moveToSettingKey(t, ctx, app, "http_proxy_enabled")
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	if !app.Config().HTTPProxyEnabled {
+		t.Fatal("expected HTTPProxyEnabled=true after Enter on HTTP 代理")
+	}
+	if got := settingsSchema[proxyToggleIdx].display(app); got != "开" {
+		t.Fatalf("toggle display = %q, want 开", got)
+	}
+	// Left toggles OFF without clearing saved address.
+	app.HandleEvent(ctx, keyEvent(input.KeyLeft))
+	if app.Config().HTTPProxyEnabled || app.Config().HTTPProxy != rawAuthProxy {
+		t.Fatalf("after Left toggle OFF: got (%v, %q), want (false, %q)", app.Config().HTTPProxyEnabled, app.Config().HTTPProxy, rawAuthProxy)
+	}
+	if app.settingsTab != 0 {
+		t.Fatalf("Left on HTTP 代理 must toggle rather than switch tab, got tab=%d", app.settingsTab)
+	}
+	// Right toggles back ON.
+	app.HandleEvent(ctx, keyEvent(input.KeyRight))
+	if !app.Config().HTTPProxyEnabled {
+		t.Fatal("expected HTTPProxyEnabled=true after Right on HTTP 代理")
+	}
+	loaded, err = config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if !loaded.HTTPProxyEnabled || loaded.HTTPProxy != rawAuthProxy {
+		t.Fatalf("persisted config = (%v, %q), want (true, %q)", loaded.HTTPProxyEnabled, loaded.HTTPProxy, rawAuthProxy)
+	}
+	lastReload := reloadEvents[len(reloadEvents)-1]
+	if !lastReload.HTTPProxyEnabled || lastReload.HTTPProxy != rawAuthProxy {
+		t.Fatalf("last reload callback = (%v, %q), want (true, %q)", lastReload.HTTPProxyEnabled, lastReload.HTTPProxy, rawAuthProxy)
+	}
+
+	// Return to ViewInstall -> verify masked proxy summary & render across states.
+	app.HandleEvent(ctx, keyEvent(input.KeyEscape))
+	if app.View() != ViewInstall {
+		t.Fatalf("view after ESC from Settings = %v, want ViewInstall", app.View())
+	}
+	if got := app.installProxySummary(); got != "代理: "+maskedAuthProxy {
+		t.Fatalf("installProxySummary() = %q, want %q", got, "代理: "+maskedAuthProxy)
+	}
+	if strings.Contains(app.installProxySummary(), "s3cr3t") {
+		t.Fatalf("installProxySummary leaked password: %q", app.installProxySummary())
+	}
+	app.Render(canvas)
+
+	// 6. Triggering install propagates HTTPProxyEnabled and raw HTTPProxy via InstallOptions.
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	waitAsyncKind(t, app, "install_done")
+	prov.mu.Lock()
+	gotOpts := prov.lastOpts
+	prov.mu.Unlock()
+	if !gotOpts.HTTPProxyEnabled || gotOpts.HTTPProxy != rawAuthProxy {
+		t.Fatalf("Provisioner.Install received opts=(%v, %q), want (true, %q)", gotOpts.HTTPProxyEnabled, gotOpts.HTTPProxy, rawAuthProxy)
+	}
+
+	// 7. Clearing 代理地址 while proxy is ON automatically turns HTTP 代理 OFF, persists, fires callback, and sets status.
+	app.HandleEvent(ctx, keyEvent(input.KeyEscape)) // ViewPair -> ViewHome
+	app.HandleEvent(ctx, runeEvent('7'))            // ViewHome -> ViewSettings
+	moveToSettingKey(t, ctx, app, "http_proxy")
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	app.settingsInput.SetValue("")
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	if app.Config().HTTPProxyEnabled || app.Config().HTTPProxy != "" {
+		t.Fatalf("expected proxy cleared and disabled, got (%v, %q)", app.Config().HTTPProxyEnabled, app.Config().HTTPProxy)
+	}
+	if app.statusError || app.statusText != "已清空代理地址并关闭代理" {
+		t.Fatalf("status = (%q, err=%v), want (\"已清空代理地址并关闭代理\", err=false)", app.statusText, app.statusError)
+	}
+	loaded, err = config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if loaded.HTTPProxyEnabled || loaded.HTTPProxy != "" {
+		t.Fatalf("persisted config after clear = (%v, %q), want (false, \"\")", loaded.HTTPProxyEnabled, loaded.HTTPProxy)
+	}
+	lastReload = reloadEvents[len(reloadEvents)-1]
+	if lastReload.HTTPProxyEnabled || lastReload.HTTPProxy != "" {
+		t.Fatalf("last reload callback after clear = (%v, %q), want (false, \"\")", lastReload.HTTPProxyEnabled, lastReload.HTTPProxy)
+	}
+}
+
+func TestInstallFromSettings7SFocusesHTTPProxy(t *testing.T) {
+	ctx := context.Background()
+	font := render.NewBuiltinFont()
+	svc := &fakeService{
+		envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}},
+	}
+	prov := &fakeProvisioner{
+		resolveFn: func(ctx context.Context, configuredBin string, explicitOverride bool) (orca.Resolution, error) {
+			return orca.Resolution{
+				Source:           orca.SourceManaged,
+				BinPath:          "/managed/orca-ide",
+				ManagedPath:      "/managed/orca-ide",
+				ManagedInstalled: true,
+				CanAutoInstall:   true,
+			}, nil
+		},
+		installFn: func(ctx context.Context, opts orca.InstallOptions, onProgress func(orca.InstallProgress)) (orca.Resolution, error) {
+			return orca.Resolution{}, errors.New("proxy timeout")
+		},
+	}
+
+	app := NewApp(svc, config.Default(), "", font)
+	app.SetProvisioner(prov, false, nil)
+	app.StartInitialLoad(ctx)
+	waitAsyncKind(t, app, "init")
+
+	// Trigger failed update from Settings -> lands on ViewInstall with installFromSettings=true.
+	app.HandleEvent(ctx, runeEvent('7'))
+	moveToSettingKey(t, ctx, app, "update_managed")
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	waitAsyncKind(t, app, "install_done")
+	if app.View() != ViewInstall || !app.installFromSettings {
+		t.Fatalf("expected ViewInstall (fromSettings=true), got view=%v fromSettings=%v", app.View(), app.installFromSettings)
+	}
+
+	// Press 's' from ViewInstall -> returns to ViewSettings focused on HTTP 代理.
+	app.HandleEvent(ctx, runeEvent('s'))
+	if app.View() != ViewSettings || app.settingsTab != 0 {
+		t.Fatalf("expected ViewSettings tab 0, got view=%v tab=%d", app.View(), app.settingsTab)
+	}
+	wantIdx := settingsIndexByKey("http_proxy_enabled")
+	if app.settingsIdx != wantIdx {
+		t.Fatalf("settingsIdx = %d, want %d (http_proxy_enabled)", app.settingsIdx, wantIdx)
+	}
+	if app.settingsIdx < app.settingsScroll || app.settingsIdx >= app.settingsScroll+settingsVisibleRows {
+		t.Fatalf("focused proxy row %d outside visible window [%d, %d)", app.settingsIdx, app.settingsScroll, app.settingsScroll+settingsVisibleRows)
+	}
+}
+
+func TestExitingSettingsClearsStaleValidationError(t *testing.T) {
+	ctx := context.Background()
+	font := render.NewBuiltinFont()
+
+	t.Run("ESC from Settings back to ViewInstall clears rejected proxy error", func(t *testing.T) {
+		svc := &fakeService{
+			envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}},
+		}
+		prov := &fakeProvisioner{
+			resolveFn: func(ctx context.Context, configuredBin string, explicitOverride bool) (orca.Resolution, error) {
+				return orca.Resolution{
+					Source:         orca.SourceNone,
+					CanAutoInstall: true,
+				}, nil
+			},
+		}
+
+		app := NewApp(svc, config.Default(), "", font)
+		app.SetProvisioner(prov, false, nil)
+		app.StartInitialLoad(ctx)
+		waitAsyncKind(t, app, "resolve_missing")
+		if app.View() != ViewInstall {
+			t.Fatalf("view = %v, want ViewInstall", app.View())
+		}
+
+		// Open Settings from ViewInstall and trigger a rejected proxy edit.
+		app.HandleEvent(ctx, runeEvent('7'))
+		moveToSettingKey(t, ctx, app, "http_proxy")
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		app.settingsInput.SetValue("socks5://127.0.0.1:1080")
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		if !app.statusError || app.statusText == "" {
+			t.Fatalf("expected statusError after invalid proxy edit, got err=%v text=%q", app.statusError, app.statusText)
+		}
+
+		// Press ESC to return to ViewInstall -> stale Settings error must be cleared.
+		app.HandleEvent(ctx, keyEvent(input.KeyEscape))
+		if app.View() != ViewInstall {
+			t.Fatalf("view after ESC = %v, want ViewInstall", app.View())
+		}
+		if app.statusError || app.statusText != "" {
+			t.Fatalf("stale Settings error leaked to ViewInstall: err=%v text=%q", app.statusError, app.statusText)
+		}
+	})
+
+	t.Run("ESC and toggleSettings from Settings back to ViewHome clear rejected proxy error", func(t *testing.T) {
+		svc := orca.NewDemoClient(0)
+		app := NewApp(svc, config.Default(), "", font)
+		if err := app.LoadInitialSync(ctx); err != nil {
+			t.Fatalf("LoadInitialSync: %v", err)
+		}
+		if app.View() != ViewHome {
+			t.Fatalf("view = %v, want ViewHome", app.View())
+		}
+
+		// 1. Trigger rejected proxy edit and close via ESC.
+		app.HandleEvent(ctx, runeEvent('7'))
+		moveToSettingKey(t, ctx, app, "http_proxy")
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		app.settingsInput.SetValue("ftp://127.0.0.1:21")
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		if !app.statusError {
+			t.Fatalf("expected statusError after invalid proxy edit, got %q", app.statusText)
+		}
+		app.HandleEvent(ctx, keyEvent(input.KeyEscape))
+		if app.View() != ViewHome || app.statusError || app.statusText != "" {
+			t.Fatalf("after ESC to ViewHome: view=%v err=%v text=%q", app.View(), app.statusError, app.statusText)
+		}
+
+		// 2. Trigger rejected proxy edit and close via toggleSettings (same tab).
+		app.HandleEvent(ctx, runeEvent('7'))
+		moveToSettingKey(t, ctx, app, "http_proxy")
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		app.settingsInput.SetValue("ftp://127.0.0.1:21")
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		if !app.statusError {
+			t.Fatalf("expected statusError after invalid proxy edit, got %q", app.statusText)
+		}
+		app.toggleSettings(0)
+		if app.View() != ViewHome || app.statusError || app.statusText != "" {
+			t.Fatalf("after toggleSettings(0) to ViewHome: view=%v err=%v text=%q", app.View(), app.statusError, app.statusText)
+		}
+	})
 }

@@ -26,30 +26,30 @@ func NewDemoClient(replyDelay time.Duration) *DemoClient {
 		delay: replyDelay,
 		envs: []Environment{
 			{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true},
-			{ID: "env-easepi", Name: "easepi-ubuntu2", HostPlatform: "linux", LastUsedAt: now - 60_000},
+			{ID: "env-remote", Name: "my-server", HostPlatform: "linux", LastUsedAt: now - 60_000},
 			{ID: "env-lab", Name: "homelab-gpu", HostPlatform: "linux", LastUsedAt: now - 3600_000},
 		},
 		botsByEnv: map[string][]Bot{
 			"local": {
 				{
-					ID:        "bot-zhatian",
-					Name:      "炸天",
+					ID:        "bot-demo",
+					Name:      "DemoBot",
 					Agent:     "antigravity",
 					Specialty: "编程与系统助手，支持任务编排和远程节点联动",
 					Chats:     &BotChatsSummary{Count: 2, Home: true},
 				},
 				{
-					ID:        "bot-easepi",
-					Name:      "easePi",
+					ID:        "bot-ops",
+					Name:      "OpsBot",
 					Agent:     "codex",
 					Specialty: "Linux 节点运维与调试助手",
-					Server:    &BotServer{Name: "easepi-ubuntu2", On: "easepi-ubuntu2"},
+					Server:    &BotServer{Name: "my-server", On: "my-server"},
 				},
 			},
-			"easepi-ubuntu2": {
+			"my-server": {
 				{
-					ID:        "bot-easepi",
-					Name:      "easePi",
+					ID:        "bot-ops",
+					Name:      "OpsBot",
 					Agent:     "codex",
 					Specialty: "Linux 节点运维与调试助手",
 					Chats:     &BotChatsSummary{Count: 2, Home: true},
@@ -66,9 +66,9 @@ func NewDemoClient(replyDelay time.Duration) *DemoClient {
 			},
 		},
 		chatsByKey: map[string][]Chat{
-			"local/炸天": {
+			"local/DemoBot": {
 				{
-					ID:             "demo-chat-zhatian-home",
+					ID:             "demo-chat-main-home",
 					Title:          "Home",
 					LastActivityAt: now - 120_000,
 					LastAsked:      "检查一下 CardputerZero 打包状态",
@@ -77,8 +77,8 @@ func NewDemoClient(replyDelay time.Duration) *DemoClient {
 					LastTurn:       &ChatTurn{State: "settled", At: now - 120_000, Outcome: "success"},
 				},
 				{
-					ID:             "demo-chat-zhatian-dev",
-					Title:          "Cardputer 插件开发",
+					ID:             "demo-chat-main-dev",
+					Title:          "Cardputer 应用开发",
 					LastActivityAt: now - 900_000,
 					LastAsked:      "Noto CJK 字体字号建议多少？",
 					LastSaid:       "建议不小于 12px，优先加载系统内置 Noto CJK Sans。",
@@ -86,9 +86,9 @@ func NewDemoClient(replyDelay time.Duration) *DemoClient {
 					LastTurn:       &ChatTurn{State: "settled", At: now - 900_000, Outcome: "success"},
 				},
 			},
-			"easepi-ubuntu2/easePi": {
+			"my-server/OpsBot": {
 				{
-					ID:             "demo-chat-easepi-home",
+					ID:             "demo-chat-ops-home",
 					Title:          "Home",
 					LastActivityAt: now - 300_000,
 					LastAsked:      "查看节点负载与网络延迟",
@@ -97,7 +97,7 @@ func NewDemoClient(replyDelay time.Duration) *DemoClient {
 					LastTurn:       &ChatTurn{State: "settled", At: now - 300_000, Outcome: "success"},
 				},
 				{
-					ID:             "demo-chat-easepi-deploy",
+					ID:             "demo-chat-ops-deploy",
 					Title:          "服务部署日志",
 					LastActivityAt: now - 7200_000,
 					LastAsked:      "重启 orcad 后状态正常吗？",
@@ -117,21 +117,21 @@ func NewDemoClient(replyDelay time.Duration) *DemoClient {
 			},
 		},
 		messagesByID: map[string][]Message{
-			"demo-chat-zhatian-home": {
-				{Role: "user", Text: "帮我检查一下 easepi-ubuntu2 节点的连通性。"},
-				{Role: "assistant", Text: "节点 easepi-ubuntu2 已通过 SSH 隧道在线，RTT 约 6ms，Bot easePi 状态空闲。"},
+			"demo-chat-main-home": {
+				{Role: "user", Text: "帮我检查一下 my-server 节点的连通性。"},
+				{Role: "assistant", Text: "节点 my-server 已通过 SSH 隧道在线，RTT 约 6ms，Bot OpsBot 状态空闲。"},
 				{Role: "user", Text: "很好！检查一下 CardputerZero 打包状态。"},
 				{Role: "assistant", Text: "已完成 arm64 交叉编译与 320x170 界面检查，所有单元测试均已通过，可直接安装到设备测试。"},
 			},
-			"demo-chat-zhatian-dev": {
+			"demo-chat-main-dev": {
 				{Role: "user", Text: "Noto CJK 字体字号建议多少？"},
 				{Role: "assistant", Text: "按 CP0_dev.md 规范，建议 12px 及以上 Regular 字重，优先使用系统内置 Noto CJK Sans。"},
 			},
-			"demo-chat-easepi-home": {
+			"demo-chat-ops-home": {
 				{Role: "user", Text: "查看节点负载与网络延迟"},
 				{Role: "assistant", Text: "CPU 负载 0.24，内存占用 38%，WebSocket 与 SSH 隧道均正常。"},
 			},
-			"demo-chat-easepi-deploy": {
+			"demo-chat-ops-deploy": {
 				{Role: "user", Text: "重启 orcad 后状态正常吗？"},
 				{Role: "assistant", Text: "orcad.service active (running)，端口监听正常。"},
 			},
