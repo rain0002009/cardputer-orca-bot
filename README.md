@@ -7,7 +7,7 @@
 - **严格 320×170 软件帧缓冲渲染**：Windows 本地预览与 CardputerZero 真机逐像素一致，零 CGO 依赖（`CGO_ENABLED=0` 即可交叉编译 ARM64）。
 - **中英文清晰渲染**：遵循 `CP0_dev.md` 字体规范（字号 ≥ 12px），Linux 优先自动加载系统内置 `Noto CJK Sans`（及 `DejaVu Sans` / `JetBrains Mono`），Windows 预览自动回退微软雅黑（`msyh.ttc`）/ `NotoSansSC` / 黑体，并支持按像素宽度自动折行。
 - **完整 Orca CLI 链路**：
-  - `orca environment list --json` / `orca environment add --name <name> --pairing-code <code> --json`
+  - `orca environment list --json` / `orca environment add --name <name> --pairing-code <code> --json` / `orca environment rm --environment <selector> --json`
   - `orca bot list [--environment <selector>] --json`
   - `orca bot chats --bot <name> [--environment <selector>] --json`
   - `orca agent read orca_session_id:<id> --limit <n> [--environment <selector>] --json`
@@ -181,6 +181,7 @@ sudo dpkg -i cardputer-orca-bot_0.1.0-1_arm64.deb
 | 全局 | `Ctrl+Q` | 立即退出应用 |
 | 首页 (Bot 列表) | `↑`/`↓` 或 `F`/`X` | 上下选择 Bot 会话（非输入模式支持单键 `F/Z/X/C`） |
 | 首页 (Bot 列表) | `←`/`→` / `Z`/`C` / `Tab` / `4` | 切换 Orca Environment 节点 |
+| 首页 (Bot 列表) | `D` / `Delete` | 确认并异步删除选中的远程节点（`Enter` 确认，`ESC` 取消；内置 `local` 不可删除） |
 | 首页 (Bot 列表) | `5` / `P` | 打开配对弹窗（`orca environment add`） |
 | 首页 (Bot 列表) | `6` / `R` / `Ctrl+R` / `F5` | 刷新当前节点 Bots 与会话 |
 | 首页 (Bot 列表) | `7` / `S` | 打开系统配置 |

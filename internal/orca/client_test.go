@@ -75,6 +75,50 @@ func TestAddEnvironment(t *testing.T) {
 	}
 }
 
+func TestRemoveEnvironment(t *testing.T) {
+	mr := &mockRunner{
+		responses: []mockResponse{{
+			stdout: `{"id":"rm1","ok":true,"result":{}}`,
+		}},
+	}
+	cli := NewClient("orca", mr)
+	if err := cli.RemoveEnvironment(context.Background(), "lab-box"); err != nil {
+		t.Fatalf("RemoveEnvironment failed: %v", err)
+	}
+	wantArgs := []string{"environment", "rm", "--environment", "lab-box", "--json"}
+	if !reflect.DeepEqual(mr.calls[0].args, wantArgs) {
+		t.Fatalf("args = %v, want %v", mr.calls[0].args, wantArgs)
+	}
+}
+
+func TestRemoveEnvironmentRejectsBuiltInLocalWithoutRunningCLI(t *testing.T) {
+	mr := &mockRunner{}
+	cli := NewClient("orca", mr)
+	if err := cli.RemoveEnvironment(context.Background(), "LOCAL"); err == nil || !strings.Contains(err.Error(), "built-in local") {
+		t.Fatalf("expected built-in local rejection, got %v", err)
+	}
+	if err := cli.RemoveEnvironment(context.Background(), "  "); err == nil {
+		t.Fatal("expected empty selector error")
+	}
+	if len(mr.calls) != 0 {
+		t.Fatalf("protected removal must not invoke CLI, got %+v", mr.calls)
+	}
+}
+
+func TestRemoveEnvironmentSurfacesCLIError(t *testing.T) {
+	mr := &mockRunner{
+		responses: []mockResponse{{
+			stdout:   `{"id":"rm1","ok":false,"error":{"code":"not_found","message":"unknown environment"}}`,
+			exitCode: 1,
+		}},
+	}
+	cli := NewClient("orca", mr)
+	err := cli.RemoveEnvironment(context.Background(), "missing")
+	if err == nil || !strings.Contains(err.Error(), "not_found") {
+		t.Fatalf("expected CLI error, got %v", err)
+	}
+}
+
 func TestListBotsAndChatsAndTargetEnvironment(t *testing.T) {
 	mr := &mockRunner{
 		responses: []mockResponse{

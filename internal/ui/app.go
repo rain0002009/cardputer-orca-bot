@@ -72,6 +72,9 @@ type asyncResult struct {
 	unpaired      bool
 	resetOrcaBin  bool
 	loadErr       error
+	deletedName   string
+	removed       bool
+	recovered     bool
 	receive       receiveUpdate
 }
 
@@ -97,6 +100,7 @@ type loadOutcome struct {
 	items        []ChatListItem
 	autoOpenPair bool
 	unpaired     bool
+	statusMsg    string
 	err          error
 }
 
@@ -145,6 +149,10 @@ type App struct {
 	items      []ChatListItem
 	itemIdx    int
 	itemScroll int
+
+	// Remote environment deletion confirmation state
+	deleteConfirm bool
+	deleteTarget  string
 
 	// Active chat state
 	activeItem   *ChatListItem
@@ -279,6 +287,13 @@ func (a *App) CurrentEnv() string {
 	return a.envs[a.envIdx].Name
 }
 
+func (a *App) selectedEnvironment() (orca.Environment, bool) {
+	if len(a.envs) == 0 || a.envIdx < 0 || a.envIdx >= len(a.envs) {
+		return orca.Environment{}, false
+	}
+	return a.envs[a.envIdx], true
+}
+
 func (a *App) cliReady() bool {
 	if a.provisioner == nil {
 		return true
@@ -403,32 +418,15 @@ func (a *App) StartInitialLoad(ctx context.Context) {
 		a.statusText = "正在连接 Orca..."
 		defaultEnv := a.cfg.DefaultEnvironment
 		go func() {
-			envs, envErr := a.svc.ListEnvironments(ctx)
-			if len(envs) == 0 {
-				envs = []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}
-			}
-			targetEnv := defaultEnv
-			found := false
-			for _, e := range envs {
-				if e.Name == targetEnv {
-					found = true
-					break
-				}
-			}
-			if !found {
-				targetEnv = envs[0].Name
-			}
-
-			items, err := a.fetchBotChats(ctx, targetEnv)
-			if err == nil && envErr != nil {
-				err = envErr
-			}
+			outcome := a.loadEnvironmentsAndBots(ctx, defaultEnv, false)
 			a.resultsCh <- asyncResult{
-				kind:    "init",
-				envs:    envs,
-				envName: targetEnv,
-				items:   items,
-				err:     err,
+				kind:      "init",
+				envs:      outcome.envs,
+				envName:   outcome.envName,
+				items:     outcome.items,
+				unpaired:  outcome.unpaired,
+				statusMsg: outcome.statusMsg,
+				loadErr:   outcome.err,
 			}
 		}()
 		return
@@ -468,6 +466,7 @@ func (a *App) StartInitialLoad(ctx context.Context) {
 			items:         r.outcome.items,
 			autoOpenPair:  r.outcome.autoOpenPair,
 			unpaired:      r.outcome.unpaired,
+			statusMsg:     r.outcome.statusMsg,
 			loadErr:       r.outcome.err,
 		}
 	}()
@@ -476,89 +475,46 @@ func (a *App) StartInitialLoad(ctx context.Context) {
 func (a *App) loadEnvironmentsAndBots(ctx context.Context, defaultEnv string, fromInstall bool) loadOutcome {
 	envs, envErr := a.svc.ListEnvironments(ctx)
 	if len(envs) == 0 {
-		envs = []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}
+		return loadOutcome{
+			envs:     []orca.Environment{},
+			unpaired: true,
+			err:      envErr,
+		}
 	}
 
 	firstRemote, hasRemote := findFirstRemoteEnv(envs)
-	if !hasRemote {
-		targetEnv := envs[0].Name
-		if fromInstall {
+	if fromInstall {
+		if !hasRemote {
 			return loadOutcome{
 				envs:         envs,
-				envName:      targetEnv,
 				autoOpenPair: true,
 				unpaired:     true,
 				err:          envErr,
 			}
 		}
-		localItems, botErr := a.fetchBotChats(ctx, targetEnv)
-		if botErr == nil && len(localItems) > 0 {
-			return loadOutcome{
-				envs:    envs,
-				envName: targetEnv,
-				items:   localItems,
-				err:     envErr,
-			}
-		}
-		if envErr != nil {
-			return loadOutcome{
-				envs:    envs,
-				envName: targetEnv,
-				err:     envErr,
-			}
-		}
-		return loadOutcome{
-			envs:     envs,
-			envName:  targetEnv,
-			unpaired: true,
+		defaultEnv = firstRemote.Name
+	}
+
+	targetEnv := strings.TrimSpace(defaultEnv)
+	if targetEnv == "" || !hasEnvByName(envs, targetEnv) {
+		if hasRemote {
+			targetEnv = firstRemote.Name
+		} else {
+			targetEnv = envs[0].Name
 		}
 	}
 
-	if defaultEnv != "" && defaultEnv != "local" && hasEnvByName(envs, defaultEnv) {
-		targetEnv := defaultEnv
-		items, botErr := a.fetchBotChats(ctx, targetEnv)
-		if botErr == nil {
-			botErr = envErr
-		}
-		return loadOutcome{
-			envs:    envs,
-			envName: targetEnv,
-			items:   items,
-			err:     botErr,
-		}
-	}
-
-	if fromInstall {
-		targetEnv := firstRemote.Name
-		items, botErr := a.fetchBotChats(ctx, targetEnv)
-		if botErr == nil {
-			botErr = envErr
-		}
-		return loadOutcome{
-			envs:    envs,
-			envName: targetEnv,
-			items:   items,
-			err:     botErr,
-		}
-	}
-
-	if defaultEnv == "local" && hasEnvByName(envs, "local") {
-		localItems, localErr := a.fetchBotChats(ctx, "local")
-		if localErr == nil {
-			return loadOutcome{
-				envs:    envs,
-				envName: "local",
-				items:   localItems,
-				err:     envErr,
-			}
-		}
-	}
-
-	targetEnv := firstRemote.Name
 	items, botErr := a.fetchBotChats(ctx, targetEnv)
 	if botErr == nil {
 		botErr = envErr
 	}
+
+	// The built-in local selector is synthetic and may point at no runtime on
+	// CardputerZero. Hide it and recover instead of trapping the user there.
+	if botErr != nil && isImplicitLocalName(targetEnv) && hasEnvByName(envs, targetEnv) {
+		return a.loadEnvironmentFallback(ctx, removeImplicitLocal(envs), true, "本地节点不可用", envErr)
+	}
+
 	return loadOutcome{
 		envs:    envs,
 		envName: targetEnv,
@@ -567,6 +523,76 @@ func (a *App) loadEnvironmentsAndBots(ctx context.Context, defaultEnv string, fr
 	}
 }
 
+// loadEnvironmentFallback selects the first remote environment after a failed
+// synthetic local or removed node. If no remote exists, it returns pairing
+// guidance rather than retaining an unavailable implicit local selector.
+func (a *App) loadEnvironmentFallback(
+	ctx context.Context,
+	envs []orca.Environment,
+	invalidLocal bool,
+	reason string,
+	listErr error,
+) loadOutcome {
+	if invalidLocal {
+		envs = removeImplicitLocal(envs)
+	}
+	target, ok := findFirstRemoteEnv(envs)
+	if !ok {
+		local, hasLocal := findFirstLocalEnv(envs)
+		if !hasLocal {
+			return loadOutcome{
+				envs:      []orca.Environment{},
+				unpaired:  true,
+				statusMsg: reason + "，请按 5/P 配对远程主机",
+				err:       listErr,
+			}
+		}
+		target = local
+	}
+
+	items, err := a.fetchBotChats(ctx, target.Name)
+	if err == nil {
+		err = listErr
+	}
+	if err != nil && target.IsLocal {
+		return loadOutcome{
+			envs:      []orca.Environment{},
+			unpaired:  true,
+			statusMsg: reason + "，请按 5/P 配对远程主机",
+		}
+	}
+	return loadOutcome{
+		envs:      envs,
+		envName:   target.Name,
+		items:     items,
+		statusMsg: reason + "，已切换至 " + target.Name,
+		err:       err,
+	}
+}
+
+func isImplicitLocalName(name string) bool {
+	return strings.EqualFold(strings.TrimSpace(name), "local")
+}
+
+func removeImplicitLocal(envs []orca.Environment) []orca.Environment {
+	out := make([]orca.Environment, 0, len(envs))
+	for _, env := range envs {
+		if env.IsLocal && isImplicitLocalName(env.Name) {
+			continue
+		}
+		out = append(out, env)
+	}
+	return out
+}
+
+func findFirstLocalEnv(envs []orca.Environment) (orca.Environment, bool) {
+	for _, env := range envs {
+		if env.IsLocal && isImplicitLocalName(env.Name) {
+			return env, true
+		}
+	}
+	return orca.Environment{}, false
+}
 func findFirstRemoteEnv(envs []orca.Environment) (orca.Environment, bool) {
 	for _, e := range envs {
 		if !e.IsLocal && strings.TrimSpace(e.Name) != "" && e.Name != "local" {
@@ -591,37 +617,42 @@ func (a *App) hasRemoteEnvs() bool {
 }
 
 func (a *App) isUnpairedHome() bool {
+	if a.busy || a.statusError || len(a.items) != 0 || a.hasRemoteEnvs() {
+		return false
+	}
+	if len(a.envs) == 0 {
+		return true
+	}
 	return a.provisioner != nil &&
 		a.hasResolved &&
-		a.resolution.Source != orca.SourceNone &&
-		!a.hasRemoteEnvs() &&
-		len(a.items) == 0 &&
-		!a.busy &&
-		!a.statusError
+		a.resolution.Source != orca.SourceNone
 }
 
 // LoadInitialSync synchronously loads environments and bot chats (for tests and screenshot export).
 func (a *App) LoadInitialSync(ctx context.Context) error {
-	envs, envErr := a.svc.ListEnvironments(ctx)
-	if len(envs) > 0 {
-		a.envs = envs
+	outcome := a.loadEnvironmentsAndBots(ctx, a.cfg.DefaultEnvironment, false)
+	if outcome.envs != nil {
+		a.envs = outcome.envs
 	}
-	a.selectEnvByName(a.cfg.DefaultEnvironment)
-	items, err := a.fetchBotChats(ctx, a.CurrentEnv())
-	a.items = items
+	a.selectEnvByName(outcome.envName)
+	a.items = outcome.items
 	a.itemIdx = 0
 	a.itemScroll = 0
 	a.busy = false
 	a.dirty = true
-	if err != nil {
-		a.setError(err.Error())
-		return err
+	if outcome.err != nil {
+		a.setError(outcome.err.Error())
+		return outcome.err
 	}
-	if envErr != nil {
-		a.setError(envErr.Error())
-		return envErr
+	if outcome.unpaired {
+		a.setStatus("Orca CLI 已就绪，按 5/P 配对远程主机")
+		return nil
 	}
-	a.setStatus(fmt.Sprintf("已加载 %d 个会话", len(items)))
+	if outcome.statusMsg != "" {
+		a.setStatus(outcome.statusMsg)
+	} else {
+		a.setStatus(fmt.Sprintf("已加载 %d 个会话", len(a.items)))
+	}
 	return nil
 }
 
@@ -766,7 +797,7 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 				a.applyBinIfCurrent(res.gen, res.resolution.BinPath)
 			}
 		}
-		if len(res.envs) > 0 {
+		if res.envs != nil {
 			a.envs = res.envs
 		}
 		a.selectEnvByName(res.envName)
@@ -781,6 +812,8 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 			a.setError(loadErr.Error())
 		} else if res.unpaired {
 			a.setStatus("Orca CLI 已就绪，按 5/P 配对远程主机")
+		} else if res.statusMsg != "" {
+			a.setStatus(res.statusMsg)
 		} else {
 			a.setStatus(fmt.Sprintf("%s · %d 个会话", a.CurrentEnv(), len(res.items)))
 		}
@@ -957,26 +990,56 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 		}
 	case "refresh_env":
 		a.busy = false
+		if res.envs != nil {
+			a.envs = res.envs
+		}
 		if res.err != nil {
-			if a.provisioner != nil && !a.hasRemoteEnvs() && res.envName == "local" {
-				a.items = nil
-				a.setStatus("Orca CLI 已就绪，按 5/P 配对远程主机")
-				return
-			}
 			a.setError(res.err.Error())
 			return
 		}
-		if res.envName == a.CurrentEnv() {
-			a.items = res.items
-			if a.itemIdx >= len(a.items) {
-				a.itemIdx = maxInt(0, len(a.items)-1)
-			}
-			a.itemScroll = 0
-			if a.provisioner != nil && !a.hasRemoteEnvs() && len(res.items) == 0 {
-				a.setStatus("Orca CLI 已就绪，按 5/P 配对远程主机")
+		a.selectEnvByName(res.envName)
+		a.items = res.items
+		a.itemIdx = 0
+		a.itemScroll = 0
+		switch {
+		case res.unpaired:
+			a.setStatus("Orca CLI 已就绪，按 5/P 配对远程主机")
+		case res.statusMsg != "":
+			a.setStatus(res.statusMsg)
+		default:
+			a.setStatus(fmt.Sprintf("%s · %d 个会话", a.CurrentEnv(), len(res.items)))
+		}
+	case "remove_env":
+		a.busy = false
+		a.deleteConfirm = false
+		a.deleteTarget = ""
+		if res.removed && res.deletedName != "" && referencesEnvironment(a.cfg.DefaultEnvironment, res.deletedName) {
+			a.cfg.DefaultEnvironment = ""
+			a.saveConfig()
+		}
+		if res.envs != nil {
+			a.envs = res.envs
+		}
+		a.selectEnvByName(res.envName)
+		a.items = res.items
+		a.itemIdx = 0
+		a.itemScroll = 0
+		if res.err != nil {
+			if res.removed {
+				a.setError(res.err.Error())
 			} else {
-				a.setStatus(fmt.Sprintf("%s · %d 个会话", a.CurrentEnv(), len(res.items)))
+				a.setError("删除失败: " + res.err.Error())
 			}
+			return
+		}
+		if res.unpaired {
+			a.setStatus("已删除 " + res.deletedName + "，请按 5/P 配对远程主机")
+			return
+		}
+		if res.statusMsg != "" {
+			a.setStatus(res.statusMsg)
+		} else {
+			a.setStatus("已删除 " + res.deletedName)
 		}
 	case "pair":
 		a.pairing = false
@@ -985,7 +1048,7 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 			a.setError("配对失败: " + res.err.Error())
 			return
 		}
-		if len(res.envs) > 0 {
+		if res.envs != nil {
 			a.envs = res.envs
 		}
 		a.selectEnvByName(res.envName)
@@ -996,6 +1059,7 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 		a.pairName.Clear()
 		a.pairCode.Clear()
 		a.setStatus("已配对 " + res.envName)
+
 	case "read_chat":
 		a.busy = false
 		if res.err != nil {
@@ -1095,7 +1159,7 @@ func (a *App) HandleEvent(ctx context.Context, ev input.Event) {
 
 	// Global Help/Settings toggle: F1 or dedicated Help key (fn+H on CardputerZero)
 	if k.Code == input.KeyF1 || k.Code == input.KeyHelp || (k.Mods&input.ModAlt != 0 && unicode.ToLower(k.Rune) == 'h') {
-		if !a.installMode && !a.uninstalling && !a.uninstallConfirm && a.view != ViewReceivePair {
+		if !a.installMode && !a.uninstalling && !a.uninstallConfirm && !a.deleteConfirm && a.view != ViewReceivePair {
 			a.toggleSettings(1)
 		}
 		return
@@ -1142,6 +1206,18 @@ func (a *App) handleTextCommit(text string) {
 }
 
 func (a *App) handleHomeKey(ctx context.Context, k input.KeyEvent) {
+	if a.deleteConfirm {
+		switch k.Code {
+		case input.KeyEnter:
+			a.confirmDeleteSelected(ctx)
+		case input.KeyEscape:
+			a.deleteConfirm = false
+			a.deleteTarget = ""
+			a.setStatus("已取消删除节点")
+		}
+		return
+	}
+
 	// Per CP0_keys.md: when not in text input mode, F/Z/X/C also act as Up/Left/Down/Right!
 	navCode := k.Code
 	if k.Code == input.KeyRune && k.Mods == 0 {
@@ -1162,6 +1238,9 @@ func (a *App) handleHomeKey(ctx context.Context, k input.KeyEvent) {
 			return
 		case '6', 'r':
 			a.triggerRefreshEnv(ctx)
+			return
+		case 'd':
+			a.requestDeleteSelected()
 			return
 		case '7', 's':
 			a.toggleSettings(0)
@@ -1200,6 +1279,8 @@ func (a *App) handleHomeKey(ctx context.Context, k input.KeyEvent) {
 		a.cycleEnvironment(ctx, -1)
 	case input.KeyRight, input.KeyTab:
 		a.cycleEnvironment(ctx, 1)
+	case input.KeyDelete:
+		a.requestDeleteSelected()
 	case input.KeyF5:
 		a.triggerRefreshEnv(ctx)
 	case input.KeyEnter:
@@ -1224,8 +1305,16 @@ func (a *App) cycleEnvironment(ctx context.Context, delta int) {
 	if !a.requireCLIReady() {
 		return
 	}
-	if len(a.envs) <= 1 {
-		a.setStatus("仅 1 个节点，按 5 配对远程主机")
+	if a.busy {
+		a.setStatus("正在处理节点操作，请稍候")
+		return
+	}
+	if len(a.envs) == 0 {
+		a.setStatus("暂无可用节点，按 5/P 配对远程主机")
+		return
+	}
+	if len(a.envs) == 1 {
+		a.setStatus("仅 1 个节点，按 5/P 配对远程主机")
 		return
 	}
 	a.envIdx = (a.envIdx + delta + len(a.envs)) % len(a.envs)
@@ -1235,24 +1324,137 @@ func (a *App) cycleEnvironment(ctx context.Context, delta int) {
 	a.triggerRefreshEnv(ctx)
 }
 
+func (a *App) requestDeleteSelected() {
+	if !a.requireCLIReady() || a.busy {
+		return
+	}
+	if len(a.envs) == 0 {
+		a.setStatus("暂无可用节点，按 5/P 配对远程主机")
+		return
+	}
+	env := a.envs[a.envIdx]
+	if env.IsLocal || isImplicitLocalName(env.Name) {
+		a.setStatus("内置 local 节点不可删除")
+		return
+	}
+	a.deleteTarget = strings.TrimSpace(env.Name)
+	if a.deleteTarget == "" {
+		a.deleteTarget = strings.TrimSpace(env.ID)
+	}
+	a.deleteConfirm = true
+	a.setStatus("按 Enter 确认删除 " + a.deleteTarget + "，ESC 取消")
+	a.dirty = true
+}
+
+func (a *App) confirmDeleteSelected(ctx context.Context) {
+	if !a.deleteConfirm || a.busy {
+		return
+	}
+	target := strings.TrimSpace(a.deleteTarget)
+	a.deleteConfirm = false
+	a.deleteTarget = ""
+	if target == "" || isImplicitLocalName(target) {
+		a.setStatus("内置 local 节点不可删除")
+		return
+	}
+	if !a.requireCLIReady() {
+		return
+	}
+	a.busy = true
+	a.statusError = false
+	a.statusText = "正在删除 " + target + "..."
+	a.dirty = true
+	go func() {
+		if err := a.svc.RemoveEnvironment(ctx, target); err != nil {
+			a.resultsCh <- asyncResult{kind: "remove_env", deletedName: target, err: err}
+			return
+		}
+		envs, listErr := a.svc.ListEnvironments(ctx)
+		if listErr != nil {
+			a.resultsCh <- asyncResult{
+				kind:        "remove_env",
+				deletedName: target,
+				removed:     true,
+				err:         fmt.Errorf("已删除 %s，但刷新节点失败: %w", target, listErr),
+			}
+			return
+		}
+		outcome := a.loadEnvironmentFallback(ctx, envs, false, "已删除 "+target, nil)
+		if outcome.err != nil && !outcome.unpaired {
+			outcome.err = fmt.Errorf("已删除 %s，但切换至 %s 失败: %w", target, outcome.envName, outcome.err)
+		}
+		a.resultsCh <- asyncResult{
+			kind:        "remove_env",
+			deletedName: target,
+			removed:     true,
+			envs:        outcome.envs,
+			envName:     outcome.envName,
+			items:       outcome.items,
+			unpaired:    outcome.unpaired,
+			statusMsg:   outcome.statusMsg,
+			err:         outcome.err,
+		}
+	}()
+}
+
 func (a *App) triggerRefreshEnv(ctx context.Context) {
 	if !a.requireCLIReady() {
 		return
 	}
 	env := a.CurrentEnv()
+	selected, _ := a.selectedEnvironment()
+	failedIsLocal := selected.IsLocal || (isImplicitLocalName(env) && selected.Name == env)
 	a.busy = true
 	a.statusError = false
 	a.statusText = "刷新 " + env + "..."
 	a.dirty = true
 	go func() {
 		items, err := a.fetchBotChats(ctx, env)
+		if err == nil {
+			a.resultsCh <- asyncResult{
+				kind:    "refresh_env",
+				envName: env,
+				items:   items,
+			}
+			return
+		}
+		envs, listErr := a.svc.ListEnvironments(ctx)
+		if listErr != nil {
+			a.resultsCh <- asyncResult{
+				kind:    "refresh_env",
+				envName: env,
+				err:     fmt.Errorf("刷新 %s 失败: %w", env, err),
+			}
+			return
+		}
+		var outcome loadOutcome
+		switch {
+		case failedIsLocal:
+			outcome = a.loadEnvironmentFallback(ctx, envs, true, "本地节点不可用", nil)
+		case !hasEnvByName(envs, env):
+			outcome = a.loadEnvironmentFallback(ctx, envs, false, "节点已失效", nil)
+		default:
+			outcome = loadOutcome{envs: envs, envName: env, err: err}
+		}
+		if outcome.err != nil && !outcome.unpaired {
+			outcome.err = fmt.Errorf("刷新 %s 失败: %w", env, outcome.err)
+		}
 		a.resultsCh <- asyncResult{
-			kind:    "refresh_env",
-			envName: env,
-			items:   items,
-			err:     err,
+			kind:      "refresh_env",
+			envs:      outcome.envs,
+			envName:   outcome.envName,
+			items:     outcome.items,
+			unpaired:  outcome.unpaired,
+			statusMsg: outcome.statusMsg,
+			err:       outcome.err,
 		}
 	}()
+}
+
+func referencesEnvironment(current, deleted string) bool {
+	current = strings.TrimSpace(current)
+	deleted = strings.TrimSpace(deleted)
+	return current != "" && deleted != "" && strings.EqualFold(current, deleted)
 }
 
 func (a *App) openSelectedChat(ctx context.Context) {
@@ -1887,6 +2089,7 @@ func (a *App) startUninstall(ctx context.Context) {
 			items:         r.outcome.items,
 			autoOpenPair:  r.outcome.autoOpenPair,
 			unpaired:      r.outcome.unpaired,
+			statusMsg:     r.outcome.statusMsg,
 			loadErr:       r.outcome.err,
 		}
 	}()
@@ -1924,6 +2127,7 @@ func (a *App) startReprobe(ctx context.Context) {
 			items:         r.outcome.items,
 			autoOpenPair:  r.outcome.autoOpenPair,
 			unpaired:      r.outcome.unpaired,
+			statusMsg:     r.outcome.statusMsg,
 			loadErr:       r.outcome.err,
 		}
 	}()
@@ -2351,7 +2555,11 @@ func (a *App) handleSettingsAction(ctx context.Context, action string) {
 }
 
 func (a *App) saveConfig() bool {
+	clearedDefault := strings.TrimSpace(a.cfg.DefaultEnvironment) == ""
 	a.cfg.Normalize()
+	if clearedDefault {
+		a.cfg.DefaultEnvironment = ""
+	}
 	if a.cfgPath != "" {
 		if err := config.Save(a.cfgPath, a.cfg); err != nil {
 			a.setError("保存配置失败: " + err.Error())

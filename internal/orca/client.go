@@ -229,6 +229,27 @@ func (c *Client) AddEnvironment(ctx context.Context, name, pairingCode string) (
 	}, nil
 }
 
+// RemoveEnvironment removes a saved remote Orca environment by selector. The
+// implicit built-in local environment is protected at this boundary.
+func (c *Client) RemoveEnvironment(ctx context.Context, selector string) error {
+	selector = strings.TrimSpace(selector)
+	if selector == "" {
+		return fmt.Errorf("environment selector is required")
+	}
+	if strings.EqualFold(selector, "local") {
+		return fmt.Errorf("built-in local environment cannot be removed")
+	}
+
+	resp, exitCode, err := c.runJSON(ctx, "environment", "rm", "--environment", selector, "--json")
+	if err != nil {
+		return err
+	}
+	if !resp.OK || exitCode != 0 {
+		return fmt.Errorf("environment rm failed: %s", resp.Error.String())
+	}
+	return nil
+}
+
 // ListBots lists bots reachable from the selected Orca environment.
 func (c *Client) ListBots(ctx context.Context, env string) ([]Bot, error) {
 	args := appendEnvArgs([]string{"bot", "list"}, env)

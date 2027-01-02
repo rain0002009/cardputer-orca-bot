@@ -3,6 +3,7 @@ package orca
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -187,6 +188,44 @@ func (d *DemoClient) AddEnvironment(ctx context.Context, name, pairingCode strin
 		{Role: "assistant", Text: "已通过配对码成功连接到 " + name + "，现在可以发送消息了。"},
 	}
 	return &env, nil
+}
+
+func (d *DemoClient) RemoveEnvironment(ctx context.Context, selector string) error {
+	selector = strings.TrimSpace(selector)
+	if selector == "" {
+		return fmt.Errorf("environment selector is required")
+	}
+	if strings.EqualFold(selector, "local") {
+		return fmt.Errorf("built-in local environment cannot be removed")
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	index := -1
+	name := ""
+	for i, env := range d.envs {
+		if env.IsLocal && (strings.EqualFold(selector, env.ID) || strings.EqualFold(selector, env.Name)) {
+			return fmt.Errorf("built-in local environment cannot be removed")
+		}
+		if selector == env.ID || selector == env.Name {
+			index = i
+			name = env.Name
+			break
+		}
+	}
+	if index < 0 {
+		return fmt.Errorf("environment %q not found", selector)
+	}
+
+	d.envs = append(d.envs[:index], d.envs[index+1:]...)
+	delete(d.botsByEnv, name)
+	for key := range d.chatsByKey {
+		if strings.HasPrefix(key, name+"/") {
+			delete(d.chatsByKey, key)
+		}
+	}
+	return nil
 }
 
 func (d *DemoClient) ListBots(ctx context.Context, env string) ([]Bot, error) {
