@@ -11,7 +11,6 @@ import (
 	"net/netip"
 	"net/url"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -420,29 +419,75 @@ func TestReceiverCancellationAndLifetimeTimeout(t *testing.T) {
 	})
 }
 
-func TestReceiverFallsBackToEphemeralPortWhenPreferredPortIsBusy(t *testing.T) {
-	blocker, err := net.Listen("tcp4", "0.0.0.0:0")
+func assertBoundToLoopback(t *testing.T, receiver *Receiver) int {
+	t.Helper()
+	address, ok := receiver.listener.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatalf("listener address type = %T, want *net.TCPAddr", receiver.listener.Addr())
+	}
+	if !address.IP.Equal(net.ParseIP("127.0.0.1")) {
+		t.Fatalf("listener IP = %s, want exact 127.0.0.1 binding", address.IP)
+	}
+	parsedURL, err := url.Parse(receiver.State().URL)
 	if err != nil {
-		t.Fatalf("occupy preferred port: %v", err)
+		t.Fatalf("parse receiver URL: %v", err)
+	}
+	if parsedURL.Hostname() != "127.0.0.1" {
+		t.Fatalf("advertised host = %q, want 127.0.0.1", parsedURL.Hostname())
+	}
+	return address.Port
+}
+
+func TestReceiverBindsExactResolvedAddress(t *testing.T) {
+	receiver := startLoopbackReceiver(t, Options{Port: DefaultPort})
+	assertBoundToLoopback(t, receiver)
+}
+
+func TestReceiverFallsBackToEphemeralPortOnSameExactAddress(t *testing.T) {
+	blocker, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("occupy preferred loopback port: %v", err)
 	}
 	defer blocker.Close()
 	busyPort := blocker.Addr().(*net.TCPAddr).Port
 
 	receiver := startLoopbackReceiver(t, Options{Port: busyPort})
-	parsedURL, err := url.Parse(receiver.State().URL)
-	if err != nil {
-		t.Fatalf("parse receiver URL: %v", err)
-	}
-	_, boundPortText, err := net.SplitHostPort(parsedURL.Host)
-	if err != nil {
-		t.Fatalf("split receiver host: %v", err)
-	}
-	boundPort, err := strconv.Atoi(boundPortText)
-	if err != nil {
-		t.Fatalf("parse bound port: %v", err)
-	}
+	boundPort := assertBoundToLoopback(t, receiver)
 	if boundPort == busyPort || boundPort == 0 {
 		t.Fatalf("bound port = %d, want ephemeral port different from busy port %d", boundPort, busyPort)
+	}
+}
+
+func TestReceiverRejectsPublicAndVPNLikeAddresses(t *testing.T) {
+	for _, text := range []string{
+		"8.8.8.8",
+		"203.0.113.20",
+		"100.64.10.20",
+		"198.18.0.20",
+	} {
+		address := netip.MustParseAddr(text)
+		_, _, err := selectReceiverAddress([]netip.Addr{address}, false)
+		if !errors.Is(err, ErrNoLANAddress) {
+			t.Fatalf("selectReceiverAddress(%s) error = %v, want ErrNoLANAddress", address, err)
+		}
+
+		_, err = Start(context.Background(), Options{
+			ResolveAddress: func() (netip.Addr, Source, error) {
+				return address, SourceLAN, nil
+			},
+		})
+		if err == nil || !strings.Contains(err.Error(), "private RFC1918") {
+			t.Fatalf("Start(SourceLAN, %s) error = %v, want private RFC1918 rejection", address, err)
+		}
+	}
+
+	_, err := Start(context.Background(), Options{
+		ResolveAddress: func() (netip.Addr, Source, error) {
+			return netip.MustParseAddr("10.0.0.8"), SourceLoopback, nil
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "not a loopback IPv4 address") {
+		t.Fatalf("Start(SourceLoopback, 10.0.0.8) error = %v, want source mismatch rejection", err)
 	}
 }
 
