@@ -52,6 +52,22 @@ type ChatListItem struct {
 	RemoteHost string
 }
 
+type agentVisibilityCache struct {
+	listLoaded map[string]bool
+	listed     map[string]map[string]bool
+	listErr    map[string]error
+	hidden     map[string]bool
+}
+
+func newAgentVisibilityCache() *agentVisibilityCache {
+	return &agentVisibilityCache{
+		listLoaded: make(map[string]bool),
+		listed:     make(map[string]map[string]bool),
+		listErr:    make(map[string]error),
+		hidden:     make(map[string]bool),
+	}
+}
+
 type asyncResult struct {
 	kind          string
 	gen           uint64
@@ -677,11 +693,50 @@ func (a *App) OpenSelectedChatSync(ctx context.Context) error {
 	return nil
 }
 
+// hideStaleBlankChat hides a suspicious blank chat only when both agent list
+// and agent show successfully prove that no live place/session remains. Any
+// lookup error or positive activity signal conservatively preserves the chat.
+func (a *App) hideStaleBlankChat(ctx context.Context, env, sessionID string, cache *agentVisibilityCache) bool {
+	key := env + "\x00" + sessionID
+	if hidden, ok := cache.hidden[key]; ok {
+		return hidden
+	}
+
+	if !cache.listLoaded[env] {
+		sessions, err := a.svc.ListAgentSessions(ctx, env)
+		cache.listLoaded[env] = true
+		cache.listErr[env] = err
+		if err == nil {
+			cache.listed[env] = make(map[string]bool, len(sessions))
+			for _, session := range sessions {
+				cache.listed[env][session.OrcaSessionID] = true
+			}
+		}
+	}
+	if cache.listed[env][sessionID] {
+		cache.hidden[key] = false
+		return false
+	}
+	if cache.listErr[env] != nil {
+		cache.hidden[key] = false
+		return false
+	}
+
+	shown, err := a.svc.ShowAgentSession(ctx, env, sessionID)
+	if err != nil || shown == nil || len(shown.Places) > 0 {
+		cache.hidden[key] = false
+		return false
+	}
+	cache.hidden[key] = true
+	return true
+}
+
 func (a *App) fetchBotChats(ctx context.Context, env string) ([]ChatListItem, error) {
 	bots, err := a.svc.ListBots(ctx, env)
 	if err != nil {
 		return nil, err
 	}
+	visibility := newAgentVisibilityCache()
 	var items []ChatListItem
 	for _, bot := range bots {
 		targetEnv := bot.TargetEnvironment(env)
@@ -707,6 +762,9 @@ func (a *App) fetchBotChats(ctx context.Context, env string) ([]ChatListItem, er
 		}
 		for _, ch := range chats {
 			if ch.Closed {
+				continue
+			}
+			if ch.IsSuspiciousBlank() && a.hideStaleBlankChat(ctx, targetEnv, ch.ID, visibility) {
 				continue
 			}
 			items = append(items, ChatListItem{

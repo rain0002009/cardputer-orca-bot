@@ -163,6 +163,60 @@ func TestListBotsAndChatsAndTargetEnvironment(t *testing.T) {
 	}
 }
 
+func TestListAgentSessionsAndShowAgentSession(t *testing.T) {
+	mr := &mockRunner{
+		responses: []mockResponse{
+			{
+				stdout: `{"id":"list","ok":true,"result":{"agents":[
+					{"orcaSessionId":"active-empty","kind":"chat"},
+					{"orcaSessionId":"stale-empty","kind":"chat"}
+				]}}`,
+			},
+			{
+				stdout: `{"id":"show","ok":true,"result":{"orcaSessionId":"stale-empty","kind":"chat","places":[]}}`,
+			},
+			{
+				stdout: `{"id":"show-active","ok":true,"result":{"orcaSessionId":"active-empty","kind":"chat","places":[
+					{"orcaSessionId":"active-empty","kind":"chat","state":"working"}
+				]}}`,
+			},
+		},
+	}
+	cli := NewClient("orca", mr)
+
+	sessions, err := cli.ListAgentSessions(context.Background(), "my-server")
+	if err != nil {
+		t.Fatalf("ListAgentSessions failed: %v", err)
+	}
+	if len(sessions) != 2 || sessions[0].OrcaSessionID != "active-empty" {
+		t.Fatalf("unexpected sessions: %+v", sessions)
+	}
+	wantListArgs := []string{"agent", "list", "--environment", "my-server", "--json"}
+	if !reflect.DeepEqual(mr.calls[0].args, wantListArgs) {
+		t.Fatalf("list args = %v, want %v", mr.calls[0].args, wantListArgs)
+	}
+
+	stale, err := cli.ShowAgentSession(context.Background(), "my-server", "stale-empty")
+	if err != nil {
+		t.Fatalf("ShowAgentSession stale failed: %v", err)
+	}
+	if stale.OrcaSessionID != "stale-empty" || len(stale.Places) != 0 {
+		t.Fatalf("unexpected stale session: %+v", stale)
+	}
+	wantShowArgs := []string{"agent", "show", "orca_session_id:stale-empty", "--environment", "my-server", "--json"}
+	if !reflect.DeepEqual(mr.calls[1].args, wantShowArgs) {
+		t.Fatalf("show args = %v, want %v", mr.calls[1].args, wantShowArgs)
+	}
+
+	active, err := cli.ShowAgentSession(context.Background(), "my-server", "active-empty")
+	if err != nil {
+		t.Fatalf("ShowAgentSession active failed: %v", err)
+	}
+	if len(active.Places) != 1 || active.Places[0].State != "working" {
+		t.Fatalf("unexpected active session: %+v", active)
+	}
+}
+
 func TestReadMessagesFiltersToolsAndNoReply(t *testing.T) {
 	mr := &mockRunner{
 		responses: []mockResponse{{
