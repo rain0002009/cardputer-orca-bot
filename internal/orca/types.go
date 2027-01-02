@@ -1,6 +1,9 @@
 package orca
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 // Environment represents either the implicit "local" Orca runtime or a saved
 // paired remote Orca server from `orca environment list --json`.
@@ -65,6 +68,17 @@ type Chat struct {
 	Closed         bool      `json:"closed"`
 }
 
+// IsSuspiciousBlank reports whether a non-Home chat has no user-visible history
+// or turn record. Such chats are candidates for stale-session filtering, but are
+// hidden only after active-agent-session checks.
+func (c Chat) IsSuspiciousBlank() bool {
+	return !c.Home &&
+		strings.TrimSpace(c.Title) == "" &&
+		strings.TrimSpace(c.LastAsked) == "" &&
+		strings.TrimSpace(c.LastSaid) == "" &&
+		c.LastTurn == nil
+}
+
 // DisplayTitle returns a user-friendly label for the chat.
 func (c Chat) DisplayTitle() string {
 	if c.Title != "" {
@@ -120,6 +134,20 @@ type WaitResult struct {
 	ExitCode int
 }
 
+// AgentPlace is one live pane/place reported for an Orca agent session.
+type AgentPlace struct {
+	OrcaSessionID string `json:"orcaSessionId"`
+	Kind          string `json:"kind"`
+	State         string `json:"state"`
+}
+
+// AgentSession describes an Orca session from `orca agent list/show --json`.
+type AgentSession struct {
+	OrcaSessionID string       `json:"orcaSessionId"`
+	Kind          string       `json:"kind"`
+	Places        []AgentPlace `json:"places,omitempty"`
+}
+
 // Service is the high-level Orca Bots backend consumed by the UI.
 type Service interface {
 	ListEnvironments(ctx context.Context) ([]Environment, error)
@@ -127,6 +155,8 @@ type Service interface {
 	RemoveEnvironment(ctx context.Context, selector string) error
 	ListBots(ctx context.Context, env string) ([]Bot, error)
 	ListChats(ctx context.Context, env, botName string) ([]Chat, error)
+	ListAgentSessions(ctx context.Context, env string) ([]AgentSession, error)
+	ShowAgentSession(ctx context.Context, env, sessionID string) (*AgentSession, error)
 	ReadMessages(ctx context.Context, env, sessionID string, limit int) (*Transcript, error)
 	SendMessage(ctx context.Context, env, sessionID, text string) (*SendResult, error)
 	WaitRequest(ctx context.Context, env, requestID string, timeoutSec int) (*WaitResult, error)

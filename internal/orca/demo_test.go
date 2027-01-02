@@ -71,3 +71,41 @@ func TestDemoClientRemoveEnvironmentByID(t *testing.T) {
 		t.Fatalf("removed demo node retained bots: %+v", bots)
 	}
 }
+
+func TestDemoClientAgentSessionVisibility(t *testing.T) {
+	ctx := context.Background()
+	demo := NewDemoClient(0)
+
+	sessions, err := demo.ListAgentSessions(ctx, "local")
+	if err != nil {
+		t.Fatalf("ListAgentSessions failed: %v", err)
+	}
+	found := false
+	for _, session := range sessions {
+		if session.OrcaSessionID == "demo-chat-main-dev" {
+			found = true
+			if len(session.Places) != 1 {
+				t.Fatalf("demo active session places = %+v, want one", session.Places)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("active demo chat missing from sessions: %+v", sessions)
+	}
+
+	shown, err := demo.ShowAgentSession(ctx, "local", "orca_session_id:demo-chat-main-dev")
+	if err != nil {
+		t.Fatalf("ShowAgentSession failed: %v", err)
+	}
+	if shown.OrcaSessionID != "demo-chat-main-dev" || len(shown.Places) != 1 {
+		t.Fatalf("unexpected shown demo session: %+v", shown)
+	}
+
+	missing, err := demo.ShowAgentSession(ctx, "local", "missing-session")
+	if err != nil {
+		t.Fatalf("ShowAgentSession missing failed: %v", err)
+	}
+	if len(missing.Places) != 0 {
+		t.Fatalf("missing demo session has places: %+v", missing)
+	}
+}

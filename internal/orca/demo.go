@@ -252,6 +252,65 @@ func (d *DemoClient) ListChats(ctx context.Context, env, botName string) ([]Chat
 	return out, nil
 }
 
+func (d *DemoClient) ListAgentSessions(ctx context.Context, env string) ([]AgentSession, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if env == "" {
+		env = "local"
+	}
+	var out []AgentSession
+	for key, chats := range d.chatsByKey {
+		if !strings.HasPrefix(key, env+"/") {
+			continue
+		}
+		for _, chat := range chats {
+			if chat.Closed {
+				continue
+			}
+			out = append(out, AgentSession{
+				OrcaSessionID: chat.ID,
+				Kind:          "chat",
+				Places: []AgentPlace{{
+					OrcaSessionID: chat.ID,
+					Kind:          "chat",
+					State:         "done",
+				}},
+			})
+		}
+	}
+	return out, nil
+}
+
+func (d *DemoClient) ShowAgentSession(ctx context.Context, env, sessionID string) (*AgentSession, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if env == "" {
+		env = "local"
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	sessionID = strings.TrimPrefix(sessionID, "orca_session_id:")
+	for key, chats := range d.chatsByKey {
+		if !strings.HasPrefix(key, env+"/") {
+			continue
+		}
+		for _, chat := range chats {
+			if chat.ID != sessionID || chat.Closed {
+				continue
+			}
+			return &AgentSession{
+				OrcaSessionID: chat.ID,
+				Kind:          "chat",
+				Places: []AgentPlace{{
+					OrcaSessionID: chat.ID,
+					Kind:          "chat",
+					State:         "done",
+				}},
+			}, nil
+		}
+	}
+	return &AgentSession{OrcaSessionID: sessionID, Kind: "chat"}, nil
+}
+
 func (d *DemoClient) ReadMessages(ctx context.Context, env, sessionID string, limit int) (*Transcript, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()

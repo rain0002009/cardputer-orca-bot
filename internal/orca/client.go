@@ -303,6 +303,56 @@ func (c *Client) ListChats(ctx context.Context, env, botName string) ([]Chat, er
 	return payload.Chats, nil
 }
 
+// ListAgentSessions lists agent/chat sessions with live Orca places.
+func (c *Client) ListAgentSessions(ctx context.Context, env string) ([]AgentSession, error) {
+	args := appendEnvArgs([]string{"agent", "list"}, env)
+	args = append(args, "--json")
+
+	resp, exitCode, err := c.runJSON(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	if !resp.OK || exitCode != 0 {
+		return nil, fmt.Errorf("agent list failed: %s", resp.Error.String())
+	}
+
+	var payload struct {
+		Agents []AgentSession `json:"agents"`
+	}
+	if len(resp.Result) > 0 {
+		if err := json.Unmarshal(resp.Result, &payload); err != nil {
+			return nil, fmt.Errorf("decode agent list: %w", err)
+		}
+	}
+	return payload.Agents, nil
+}
+
+// ShowAgentSession reports the live places for one Orca agent session.
+func (c *Client) ShowAgentSession(ctx context.Context, env, sessionID string) (*AgentSession, error) {
+	sid := FormatSessionID(sessionID)
+	if sid == "" {
+		return nil, fmt.Errorf("session ID is required")
+	}
+	args := appendEnvArgs([]string{"agent", "show", sid}, env)
+	args = append(args, "--json")
+
+	resp, exitCode, err := c.runJSON(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	if !resp.OK || exitCode != 0 {
+		return nil, fmt.Errorf("agent show failed: %s", resp.Error.String())
+	}
+
+	var session AgentSession
+	if len(resp.Result) > 0 {
+		if err := json.Unmarshal(resp.Result, &session); err != nil {
+			return nil, fmt.Errorf("decode agent show: %w", err)
+		}
+	}
+	return &session, nil
+}
+
 // ReadMessages fetches the recent transcript for a bot chat session.
 func (c *Client) ReadMessages(ctx context.Context, env, sessionID string, limit int) (*Transcript, error) {
 	sid := FormatSessionID(sessionID)

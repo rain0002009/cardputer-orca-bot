@@ -206,19 +206,26 @@ func (f *fakeProvisioner) Uninstall(ctx context.Context) error {
 }
 
 type fakeService struct {
-	mu          sync.Mutex
-	envs        []orca.Environment
-	envErr      error
-	botsByEn    map[string][]orca.Bot
-	chats       map[string][]orca.Chat
-	botErrEn    map[string]error
-	calls       int
-	addCalls    int
-	lastAddName string
-	lastAddCode string
-	removeCalls int
-	lastRemove  string
-	removeErr   error
+	mu       sync.Mutex
+	envs     []orca.Environment
+	envErr   error
+	botsByEn map[string][]orca.Bot
+	chats    map[string][]orca.Chat
+	botErrEn map[string]error
+
+	agentSessionsByEnv map[string][]orca.AgentSession
+	agentListErrByEnv  map[string]error
+	shownSessions      map[string]*orca.AgentSession
+	agentShowErrByEnv  map[string]error
+	agentListCalls     int
+	agentShowCalls     map[string]int
+	calls              int
+	addCalls           int
+	lastAddName        string
+	lastAddCode        string
+	removeCalls        int
+	lastRemove         string
+	removeErr          error
 }
 
 func (s *fakeService) callCount() int {
@@ -280,6 +287,36 @@ func (s *fakeService) ListChats(ctx context.Context, env, botName string) ([]orc
 	defer s.mu.Unlock()
 	s.calls++
 	return append([]orca.Chat(nil), s.chats[env+"/"+botName]...), nil
+}
+
+func (s *fakeService) ListAgentSessions(ctx context.Context, env string) ([]orca.AgentSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	s.agentListCalls++
+	if err := s.agentListErrByEnv[env]; err != nil {
+		return nil, err
+	}
+	return append([]orca.AgentSession(nil), s.agentSessionsByEnv[env]...), nil
+}
+
+func (s *fakeService) ShowAgentSession(ctx context.Context, env, sessionID string) (*orca.AgentSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	if s.agentShowCalls == nil {
+		s.agentShowCalls = make(map[string]int)
+	}
+	s.agentShowCalls[sessionID]++
+	if err := s.agentShowErrByEnv[env]; err != nil {
+		return nil, err
+	}
+	if shown := s.shownSessions[sessionID]; shown != nil {
+		copied := *shown
+		copied.Places = append([]orca.AgentPlace(nil), shown.Places...)
+		return &copied, nil
+	}
+	return &orca.AgentSession{OrcaSessionID: sessionID, Kind: "chat"}, nil
 }
 
 func (s *fakeService) ReadMessages(ctx context.Context, env, sessionID string, limit int) (*orca.Transcript, error) {
@@ -467,6 +504,107 @@ doneInstall:
 	}
 	canvas := render.NewCanvas()
 	app.Render(canvas)
+}
+
+func TestFetchBotChatsHidesOnlyStaleSuspiciousBlanks(t *testing.T) {
+	ctx := context.Background()
+	svc := &fakeService{
+		botsByEn: map[string][]orca.Bot{
+			"env": {{Name: "bot", Agent: "codex"}},
+		},
+		chats: map[string][]orca.Chat{
+			"env/bot": {
+				{ID: "stale-empty", LastActivityAt: 100},
+				{ID: "active-list-empty", LastActivityAt: 200},
+				{ID: "active-show-empty", LastActivityAt: 300},
+				{ID: "meaningful-title", Title: "Named task", LastActivityAt: 400},
+				{ID: "meaningful-turn", LastTurn: &orca.ChatTurn{State: "settled"}, LastActivityAt: 500},
+				{ID: "home-empty", Home: true, LastActivityAt: 600},
+			},
+		},
+		agentSessionsByEnv: map[string][]orca.AgentSession{
+			"env": {{OrcaSessionID: "active-list-empty", Kind: "chat"}},
+		},
+		shownSessions: map[string]*orca.AgentSession{
+			"active-show-empty": {
+				OrcaSessionID: "active-show-empty",
+				Kind:          "chat",
+				Places:        []orca.AgentPlace{{OrcaSessionID: "active-show-empty", Kind: "chat", State: "working"}},
+			},
+		},
+	}
+
+	app := NewApp(svc, config.Default(), "", render.NewBuiltinFont())
+	items, err := app.fetchBotChats(ctx, "env")
+	if err != nil {
+		t.Fatalf("fetchBotChats failed: %v", err)
+	}
+
+	got := make(map[string]bool, len(items))
+	for _, item := range items {
+		got[item.ChatID] = true
+	}
+	for _, id := range []string{"active-list-empty", "active-show-empty", "meaningful-title", "meaningful-turn", "home-empty"} {
+		if !got[id] {
+			t.Fatalf("expected chat %q to remain visible, got %+v", id, items)
+		}
+	}
+	if got["stale-empty"] {
+		t.Fatalf("stale blank chat remained visible: %+v", items)
+	}
+	if svc.agentListCalls != 1 {
+		t.Fatalf("agent list calls = %d, want one cached call", svc.agentListCalls)
+	}
+	if svc.agentShowCalls["stale-empty"] != 1 || svc.agentShowCalls["active-show-empty"] != 1 {
+		t.Fatalf("unexpected agent show calls: %+v", svc.agentShowCalls)
+	}
+	if svc.agentShowCalls["active-list-empty"] != 0 || svc.agentShowCalls["meaningful-title"] != 0 ||
+		svc.agentShowCalls["meaningful-turn"] != 0 || svc.agentShowCalls["home-empty"] != 0 {
+		t.Fatalf("non-stale or already-listed chats triggered show calls: %+v", svc.agentShowCalls)
+	}
+}
+
+func TestFetchBotChatsPreservesSuspiciousBlankWhenActivityLookupFails(t *testing.T) {
+	ctx := context.Background()
+	newService := func() *fakeService {
+		return &fakeService{
+			botsByEn: map[string][]orca.Bot{
+				"env": {{Name: "bot", Agent: "codex"}},
+			},
+			chats: map[string][]orca.Chat{
+				"env/bot": {{ID: "stale-empty"}},
+			},
+		}
+	}
+
+	t.Run("agent list error", func(t *testing.T) {
+		svc := newService()
+		svc.agentListErrByEnv = map[string]error{"env": errors.New("unavailable")}
+		app := NewApp(svc, config.Default(), "", render.NewBuiltinFont())
+		items, err := app.fetchBotChats(ctx, "env")
+		if err != nil {
+			t.Fatalf("fetchBotChats failed: %v", err)
+		}
+		if len(items) != 1 || items[0].ChatID != "stale-empty" {
+			t.Fatalf("lookup error hid chat: %+v", items)
+		}
+		if svc.agentShowCalls["stale-empty"] != 0 {
+			t.Fatalf("show should not run after list error: %+v", svc.agentShowCalls)
+		}
+	})
+
+	t.Run("agent show error", func(t *testing.T) {
+		svc := newService()
+		svc.agentShowErrByEnv = map[string]error{"env": errors.New("unavailable")}
+		app := NewApp(svc, config.Default(), "", render.NewBuiltinFont())
+		items, err := app.fetchBotChats(ctx, "env")
+		if err != nil {
+			t.Fatalf("fetchBotChats failed: %v", err)
+		}
+		if len(items) != 1 || items[0].ChatID != "stale-empty" {
+			t.Fatalf("lookup error hid chat: %+v", items)
+		}
+	})
 }
 
 func TestInstallFlowWithExistingRemoteEnvsSelectsFirstRemote(t *testing.T) {
