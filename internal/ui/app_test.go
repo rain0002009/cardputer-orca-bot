@@ -298,6 +298,23 @@ func waitAsyncKind(t *testing.T, app *App, wantKind string) asyncResult {
 	}
 }
 
+func waitReceiveEvent(t *testing.T, app *App) lanpairing.Event {
+	t.Helper()
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case res := <-app.Results():
+			update := res.receive
+			app.HandleAsyncResult(res)
+			if eventUpdate, ok := update.(receiveEventUpdate); ok {
+				return eventUpdate.event
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for receiver event")
+		}
+	}
+}
+
 func keyEvent(code input.KeyCode) input.Event {
 	return input.Event{Kind: input.EventKey, Key: input.KeyEvent{Code: code}}
 }
@@ -1873,6 +1890,15 @@ func (f *fakePairReceiver) Close() error {
 	return nil
 }
 
+func (f *fakePairReceiver) setLifetime(lifetime time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if lifetime > 0 {
+		f.snapshot.Lifetime = lifetime
+		f.snapshot.Deadline = time.Now().Add(lifetime)
+	}
+}
+
 func (f *fakePairReceiver) emit(event lanpairing.Event) {
 	f.events <- event
 }
@@ -1896,21 +1922,26 @@ func (f *fakePairReceiver) contextErr() error {
 }
 
 type fakePairReceiverFactory struct {
-	mu         sync.Mutex
-	session    *fakePairReceiver
-	startErr   error
-	failStarts int
-	startCalls int
-	lastOpts   lanpairing.Options
-	lastCtx    context.Context
+	mu               sync.Mutex
+	session          *fakePairReceiver
+	startErr         error
+	failStarts       int
+	startCalls       int
+	lastOpts         lanpairing.Options
+	lastCtx          context.Context
+	configureOptions func(*lanpairing.Options)
 }
 
 func (f *fakePairReceiverFactory) Start(ctx context.Context, opts lanpairing.Options) (PairReceiver, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.startCalls++
+	if f.configureOptions != nil {
+		f.configureOptions(&opts)
+	}
 	f.lastCtx = ctx
 	f.lastOpts = opts
+	f.session.setLifetime(opts.Lifetime)
 	if f.failStarts > 0 {
 		f.failStarts--
 		if f.startErr != nil {
@@ -2041,8 +2072,10 @@ func TestViewReceivePairOpenRenderValidReceiptAndSubmit(t *testing.T) {
 	svc := &fakeService{envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}}
 	factory := newFakeReceiverFactory()
 	app := NewApp(svc, config.Default(), "", font)
+	factory.configureOptions = func(opts *lanpairing.Options) {
+		opts.Lifetime = 2 * time.Second
+	}
 	app.SetReceiver(factory.factory())
-	app.SetReceiveTimeout(2 * time.Second)
 	if err := app.LoadInitialSync(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -2088,7 +2121,7 @@ func TestViewReceivePairOpenRenderValidReceiptAndSubmit(t *testing.T) {
 			ExplicitName: false,
 		},
 	})
-	waitAsyncKind(t, app, "receive_event")
+	waitReceiveEvent(t, app)
 
 	if app.View() != ViewPair || app.pairFocus != pairFocusSubmit {
 		t.Fatalf("after receipt: view=%v focus=%d, want ViewPair/%d", app.View(), app.pairFocus, pairFocusSubmit)
@@ -2134,7 +2167,7 @@ func TestViewReceivePairNamePrecedenceAndPreservation(t *testing.T) {
 				ExplicitName: true,
 			},
 		})
-		waitAsyncKind(t, app, "receive_event")
+		waitReceiveEvent(t, app)
 		if app.pairName.Value() != "explicit-pc" || app.pairCode.Value() != raw {
 			t.Fatalf("explicit receipt fields: name=%q code=%q", app.pairName.Value(), app.pairCode.Value())
 		}
@@ -2171,7 +2204,7 @@ func TestViewReceivePairNamePrecedenceAndPreservation(t *testing.T) {
 				ExplicitName: true,
 			},
 		})
-		waitAsyncKind(t, app, "receive_event")
+		waitReceiveEvent(t, app)
 		if app.pairName.Value() != "office-box" || app.pairCode.Value() != raw {
 			t.Fatalf("preserved receipt fields: name=%q code=%q", app.pairName.Value(), app.pairCode.Value())
 		}
@@ -2203,14 +2236,13 @@ func TestViewReceivePairEscTimeoutFatalStaleQuitAndShutdown(t *testing.T) {
 		}
 
 		parsed, _ := parsedTestPairingCode(t, "ws://10.0.0.9:8787", "runtime")
-		app.HandleAsyncResult(asyncResult{
-			kind: "receive_event",
-			gen:  staleGen,
-			receiveEvent: &lanpairing.Event{
+		app.HandleAsyncResult(asyncResult{receive: receiveEventUpdate{
+			gen: staleGen,
+			event: lanpairing.Event{
 				Type:    lanpairing.EventReceived,
 				Receipt: &lanpairing.Receipt{PairingCode: parsed, Name: parsed.SuggestedName},
 			},
-		})
+		}})
 		if app.pairCode.Value() != "" || app.pairName.Value() != "" {
 			t.Fatalf("stale receipt mutated pair form: name=%q code=%q", app.pairName.Value(), app.pairCode.Value())
 		}
@@ -2228,7 +2260,7 @@ func TestViewReceivePairEscTimeoutFatalStaleQuitAndShutdown(t *testing.T) {
 		openFakeReceiver(t, ctx, app, factory)
 
 		factory.session.emit(lanpairing.Event{Type: lanpairing.EventClosed, Reason: lanpairing.CloseReasonTimeout})
-		waitAsyncKind(t, app, "receive_event")
+		waitReceiveEvent(t, app)
 		if app.View() != ViewPair || app.pairFocus != pairFocusReceive {
 			t.Fatalf("after timeout: view=%v focus=%d", app.View(), app.pairFocus)
 		}
@@ -2250,7 +2282,7 @@ func TestViewReceivePairEscTimeoutFatalStaleQuitAndShutdown(t *testing.T) {
 			Err:    errors.New("listener crashed"),
 			Reason: lanpairing.CloseReasonFailed,
 		})
-		waitAsyncKind(t, app, "receive_event")
+		waitReceiveEvent(t, app)
 		if app.View() != ViewPair || !app.statusError || !strings.Contains(app.statusText, "局域网接收异常") {
 			t.Fatalf("fatal state: view=%v err=%v text=%q", app.View(), app.statusError, app.statusText)
 		}
@@ -2335,9 +2367,9 @@ func TestViewReceivePairInvalidSubmissionAllowsRetry(t *testing.T) {
 	if app.View() != ViewReceivePair {
 		t.Fatalf("view = %v, want ViewReceivePair", app.View())
 	}
-	ready := waitAsyncKind(t, app, "receive_event")
-	if ready.receiveEvent == nil || ready.receiveEvent.Type != lanpairing.EventReady {
-		t.Fatalf("first receiver event = %+v, want EventReady", ready.receiveEvent)
+	ready := waitReceiveEvent(t, app)
+	if ready.Type != lanpairing.EventReady {
+		t.Fatalf("first receiver event = %+v, want EventReady", ready)
 	}
 
 	invalidURL := app.receiveSnapshot.URL + "?code=not-orca"
@@ -2367,10 +2399,10 @@ func TestViewReceivePairInvalidSubmissionAllowsRetry(t *testing.T) {
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("valid POST status = %d, want 200", response.StatusCode)
 	}
-	receipt := waitAsyncKind(t, app, "receive_event")
-	if receipt.receiveEvent == nil || receipt.receiveEvent.Type != lanpairing.EventReceived ||
-		receipt.receiveEvent.Receipt == nil || receipt.receiveEvent.Receipt.PairingCode.Code != parsed.Code {
-		t.Fatalf("retry receipt = %+v", receipt.receiveEvent)
+	receipt := waitReceiveEvent(t, app)
+	if receipt.Type != lanpairing.EventReceived ||
+		receipt.Receipt == nil || receipt.Receipt.PairingCode.Code != parsed.Code {
+		t.Fatalf("retry receipt = %+v", receipt)
 	}
 	if app.View() != ViewPair || app.pairName.Value() != "retry-pc" || app.pairCode.Value() != raw {
 		t.Fatalf("retry result: view=%v name=%q code=%q", app.View(), app.pairName.Value(), app.pairCode.Value())

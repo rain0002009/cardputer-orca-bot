@@ -191,7 +191,14 @@ func Start(ctx context.Context, opts Options) (*Receiver, error) {
 		return nil, fmt.Errorf("receiver address %q is not a usable IPv4 address", address)
 	}
 	switch source {
-	case SourceLAN, SourceLoopback:
+	case SourceLAN:
+		if !isUsableLANIPv4(address) {
+			return nil, fmt.Errorf("receiver LAN address %q is not a private RFC1918 IPv4 address", address)
+		}
+	case SourceLoopback:
+		if !address.IsLoopback() {
+			return nil, fmt.Errorf("receiver loopback address %q is not a loopback IPv4 address", address)
+		}
 	default:
 		return nil, fmt.Errorf("unsupported receiver source %q", source)
 	}
@@ -201,7 +208,7 @@ func Start(ctx context.Context, opts Options) (*Receiver, error) {
 		return nil, fmt.Errorf("generate receiver token: %w", err)
 	}
 
-	listener, boundPort, err := listenPreferred(port)
+	listener, boundPort, err := listenPreferred(address, port)
 	if err != nil {
 		return nil, err
 	}
@@ -487,13 +494,14 @@ func selectReceiverAddress(addresses []netip.Addr, allowLoopback bool) (netip.Ad
 func isUsableLANIPv4(address netip.Addr) bool {
 	return address.IsValid() &&
 		address.Is4() &&
-		address.IsGlobalUnicast() &&
-		!address.IsLoopback() &&
-		!address.IsLinkLocalUnicast()
+		address.IsPrivate() &&
+		!address.IsUnspecified() &&
+		!address.IsMulticast()
 }
 
-func listenPreferred(preferredPort int) (net.Listener, int, error) {
-	listener, err := net.Listen("tcp4", net.JoinHostPort("0.0.0.0", strconv.Itoa(preferredPort)))
+func listenPreferred(address netip.Addr, preferredPort int) (net.Listener, int, error) {
+	host := address.String()
+	listener, err := net.Listen("tcp4", net.JoinHostPort(host, strconv.Itoa(preferredPort)))
 	if err == nil {
 		return listener, listener.Addr().(*net.TCPAddr).Port, nil
 	}
@@ -501,7 +509,7 @@ func listenPreferred(preferredPort int) (net.Listener, int, error) {
 		return nil, 0, fmt.Errorf("listen for pairing receiver: %w", err)
 	}
 
-	fallback, fallbackErr := net.Listen("tcp4", "0.0.0.0:0")
+	fallback, fallbackErr := net.Listen("tcp4", net.JoinHostPort(host, "0"))
 	if fallbackErr != nil {
 		return nil, 0, fmt.Errorf("listen on preferred port %d: %v; ephemeral fallback: %w", preferredPort, err, fallbackErr)
 	}
