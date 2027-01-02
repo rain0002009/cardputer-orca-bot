@@ -6,26 +6,66 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Client drives the locally installed `orca` CLI using JSON mode.
 type Client struct {
-	Bin    string
-	Runner CommandRunner
+	mu           sync.RWMutex
+	bin          string
+	allowUnbound bool
+	Runner       CommandRunner
 }
 
 // NewClient constructs an Orca CLI client.
 func NewClient(bin string, runner CommandRunner) *Client {
-	if strings.TrimSpace(bin) == "" {
+	bin = strings.TrimSpace(bin)
+	if bin == "" {
 		bin = "orca"
 	}
 	if runner == nil {
 		runner = ExecRunner{}
 	}
 	return &Client{
-		Bin:    bin,
+		bin:    bin,
 		Runner: runner,
 	}
+}
+
+// NewUnboundClient constructs an Orca CLI client with no binary bound until SetBin
+// is called with a resolved executable path. Invoking any CLI method while unbound
+// returns an error instead of executing bare "orca" (ADR-0001).
+func NewUnboundClient(runner CommandRunner) *Client {
+	if runner == nil {
+		runner = ExecRunner{}
+	}
+	return &Client{
+		allowUnbound: true,
+		Runner:       runner,
+	}
+}
+
+// SetBin dynamically updates the active Orca CLI executable path in a thread-safe manner.
+func (c *Client) SetBin(bin string) {
+	bin = strings.TrimSpace(bin)
+	c.mu.Lock()
+	if bin == "" && !c.allowUnbound {
+		bin = "orca"
+	}
+	c.bin = bin
+	c.mu.Unlock()
+}
+
+// GetBin returns the active Orca CLI executable path.
+func (c *Client) GetBin() string {
+	c.mu.RLock()
+	bin := c.bin
+	unbound := c.allowUnbound
+	c.mu.RUnlock()
+	if bin == "" && !unbound {
+		return "orca"
+	}
+	return bin
 }
 
 type cliEnvelope struct {
@@ -74,9 +114,13 @@ func appendEnvArgs(args []string, env string) []string {
 }
 
 func (c *Client) runJSON(ctx context.Context, args ...string) (cliEnvelope, int, error) {
-	stdout, stderr, exitCode, err := c.Runner.Run(ctx, c.Bin, args...)
+	bin := c.GetBin()
+	if bin == "" {
+		return cliEnvelope{}, -1, fmt.Errorf("orca CLI binary is not resolved yet")
+	}
+	stdout, stderr, exitCode, err := c.Runner.Run(ctx, bin, args...)
 	if err != nil {
-		return cliEnvelope{}, exitCode, fmt.Errorf("run %s %s: %w", c.Bin, strings.Join(args, " "), err)
+		return cliEnvelope{}, exitCode, fmt.Errorf("run %s %s: %w", bin, strings.Join(args, " "), err)
 	}
 
 	raw := extractJSON(stdout)

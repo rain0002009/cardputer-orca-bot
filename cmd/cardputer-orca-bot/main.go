@@ -96,11 +96,17 @@ func main() {
 	font := render.LoadFont(cfg.FontPath, cfg.FontSize)
 	defer font.Close()
 
-	var svc orca.Service
+	var (
+		svc  orca.Service
+		cli  *orca.Client
+		prov orca.Provisioner
+	)
 	if *demoMode {
 		svc = orca.NewDemoClient(350 * time.Millisecond)
 	} else {
-		svc = orca.NewClient(cfg.OrcaBin, orca.ExecRunner{})
+		cli = orca.NewUnboundClient(orca.ExecRunner{})
+		svc = cli
+		prov = orca.NewDefaultProvisioner()
 	}
 
 	backend, err := platform.NewBackend(platform.Options{
@@ -120,6 +126,9 @@ func main() {
 	defer cancel()
 
 	app := ui.NewApp(svc, cfg, cfgPath, font)
+	if prov != nil && cli != nil {
+		app.SetProvisioner(prov, *orcaBinFlag != "", cli.SetBin)
+	}
 	app.SetConfigChangeCallback(func(updated config.Config) {
 		newFont := render.LoadFont(updated.FontPath, updated.FontSize)
 		app.SetFont(newFont)

@@ -70,20 +70,30 @@ go run ./cmd/cardputer-orca-bot --env easepi-ubuntu2 --scale 3
 go run ./cmd/cardputer-orca-bot --render-screenshots assets/screenshots
 ```
 
-## 在 CardputerZero 上安装并配对 `orca` CLI
+## 在 CardputerZero 上安装并配对 `Orca CLI`
 
-1. 通过 SSH 登录 CardputerZero（ARM64 Linux），安装 Linux ARM64 版本的 `orca` CLI 并确认位于 `$PATH`（例如 `/usr/local/bin/orca`）：
+### 方式一：应用内自动安装 `Managed Orca CLI`（推荐）
+
+CardputerZero App 启动时会自动按优先级探测本机 `Orca CLI`（显式 `--orca-bin` / 自定义路径 → 全局 `orca-ide` → 应用私有托管副本）。若设备尚未安装 `Orca CLI`，应用会直接进入 320×170 安装引导页：
+
+- 按 `Enter` 确认后，应用将以非 root 权限在纯 Go 内下载官方 `orca-server-linux-arm64.tar.gz`（约 75 MB）、校验 `orca-server-sha256sums.txt`、解压并执行 `--version` 烟雾测试，随后原子激活至 `~/.local/share/cardputer-orca-bot/orca/`（不运行本地 Orca 后台服务，下载过程中可随时按 `ESC` 取消）。
+- 如网络访问 GitHub Releases 较慢，可在安装页或设置页按 `7`/`S` 修改 **下载镜像源**（`config.json` 中的 `orca_release_base_url`），同时支持标准 `HTTP_PROXY`/`HTTPS_PROXY` 环境变量。
+- 安装完成后若尚未配对远程主机，将自动跳转至配对页面；之后也可随时在 **设置 → 更新托管 CLI / 卸载托管 CLI** 中执行原子更新（失败自动回滚）或安全卸载（仅删除应用私有目录、保留远程主机配对数据，并自动重新探测全局 `orca-ide`）。
+
+### 方式二：手动安装全局 `orca-ide` 并配对
+
+1. 若已通过 SSH 登录 CardputerZero 并自行安装了全局 `orca-ide`（位于 `$PATH` 或 `~/.local/bin/orca-ide`），应用会自动复用全局副本而不再重复下载：
 
    ```bash
-   orca --version
+   orca-ide --version
    ```
 
-2. 在你的电脑/服务器上的 Orca 中生成配对码（`orca pair`），然后在 CardputerZero 终端或本应用的「配对」界面（按 `5`）完成配对：
+2. 在你的电脑/服务器上的 Orca 中生成配对码（`orca pair`），然后在 CardputerZero 终端或本应用的「配对」界面（按 `5`/`P`）完成配对：
 
    ```bash
-   orca environment add --name easepi-ubuntu2 --pairing-code "orca://pair?code=..."
-   orca environment list --json
-   orca bot list --environment easepi-ubuntu2 --json
+   orca-ide environment add --name easepi-ubuntu2 --pairing-code "orca://pair?code=..."
+   orca-ide environment list --json
+   orca-ide bot list --environment easepi-ubuntu2 --json
    ```
 
 3. 确保运行用户拥有访问 `/dev/fb0`（`video` 组）与 `/dev/input/event*`（`input` 组）的权限（CardputerZero 默认桌面/APPLaunch 用户已配置）。

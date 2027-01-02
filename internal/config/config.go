@@ -4,19 +4,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
 const (
-	AppDirName = "cardputer-orca-bot"
-	ConfigFile = "config.json"
+	AppDirName            = "cardputer-orca-bot"
+	ConfigFile            = "config.json"
+	DefaultReleaseBaseURL = "https://github.com/stablyai/orca/releases/latest/download"
 )
 
 // Config stores user preferences in $HOME/.config/cardputer-orca-bot/config.json.
 type Config struct {
 	OrcaBin            string `json:"orca_bin"`
+	OrcaReleaseBaseURL string `json:"orca_release_base_url"`
 	DefaultEnvironment string `json:"default_environment"`
 	FontPath           string `json:"font_path,omitempty"`
 	FontSize           int    `json:"font_size"`
@@ -31,7 +34,8 @@ type Config struct {
 // Default returns the default configuration tailored for CardputerZero (320x170).
 func Default() Config {
 	return Config{
-		OrcaBin:            "orca",
+		OrcaBin:            "",
+		OrcaReleaseBaseURL: DefaultReleaseBaseURL,
 		DefaultEnvironment: "local",
 		FontPath:           "",
 		FontSize:           12,
@@ -42,6 +46,25 @@ func Default() Config {
 		InputMode:          "auto",
 		InputDevice:        "",
 	}
+}
+
+// NormalizeReleaseBaseURL trims surrounding whitespace and trailing slashes from raw
+// and validates that it uses an http or https scheme with a non-empty host.
+// Empty or invalid values fall back to DefaultReleaseBaseURL.
+func NormalizeReleaseBaseURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return DefaultReleaseBaseURL
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return DefaultReleaseBaseURL
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if (scheme != "http" && scheme != "https") || parsed.Host == "" {
+		return DefaultReleaseBaseURL
+	}
+	return trimmed
 }
 
 // DefaultPath returns $HOME/.config/cardputer-orca-bot/config.json per CP0_dev.md.
@@ -56,9 +79,8 @@ func DefaultPath() (string, error) {
 // Normalize clamps out-of-range values and fills blank defaults.
 func (c *Config) Normalize() {
 	def := Default()
-	if strings.TrimSpace(c.OrcaBin) == "" {
-		c.OrcaBin = def.OrcaBin
-	}
+	c.OrcaBin = strings.TrimSpace(c.OrcaBin)
+	c.OrcaReleaseBaseURL = NormalizeReleaseBaseURL(c.OrcaReleaseBaseURL)
 	if strings.TrimSpace(c.DefaultEnvironment) == "" {
 		c.DefaultEnvironment = def.DefaultEnvironment
 	}
