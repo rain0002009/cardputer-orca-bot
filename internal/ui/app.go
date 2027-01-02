@@ -11,9 +11,9 @@ import (
 	"time"
 	"unicode"
 
-	"github.com/wuji/cardputer-orca-bot/internal/camera"
 	"github.com/wuji/cardputer-orca-bot/internal/config"
 	"github.com/wuji/cardputer-orca-bot/internal/input"
+	"github.com/wuji/cardputer-orca-bot/internal/lanpairing"
 	"github.com/wuji/cardputer-orca-bot/internal/orca"
 	"github.com/wuji/cardputer-orca-bot/internal/render"
 )
@@ -25,17 +25,17 @@ const (
 	ViewHome View = iota
 	ViewChat
 	ViewPair
-	ViewScanQR
+	ViewReceivePair
 	ViewSettings
 	ViewInstall
 )
 
-const defaultScanTimeout = 60 * time.Second
+const defaultReceiveTimeout = lanpairing.DefaultLifetime
 
 const (
 	pairFocusName = iota
 	pairFocusCode
-	pairFocusScan
+	pairFocusReceive
 	pairFocusSubmit
 	pairFocusCount
 )
@@ -55,27 +55,43 @@ type ChatListItem struct {
 }
 
 type asyncResult struct {
-	kind          string
-	gen           uint64
-	envs          []orca.Environment
-	items         []ChatListItem
-	transcript    *orca.Transcript
-	envName       string
-	sessionID     string
-	statusMsg     string
-	err           error
-	resolveErr    error
-	resolution    orca.Resolution
-	hasResolution bool
-	progress      orca.InstallProgress
-	cancelled     bool
-	fromSettings  bool
-	autoOpenPair  bool
-	unpaired      bool
-	resetOrcaBin  bool
-	loadErr       error
-	scanFrame     *camera.Frame
-	scanCode      string
+	kind             string
+	gen              uint64
+	envs             []orca.Environment
+	items            []ChatListItem
+	transcript       *orca.Transcript
+	envName          string
+	sessionID        string
+	statusMsg        string
+	err              error
+	resolveErr       error
+	resolution       orca.Resolution
+	hasResolution    bool
+	progress         orca.InstallProgress
+	cancelled        bool
+	fromSettings     bool
+	autoOpenPair     bool
+	unpaired         bool
+	resetOrcaBin     bool
+	loadErr          error
+	receiveEvent     *lanpairing.Event
+	receiveRemaining time.Duration
+}
+
+// PairReceiver is the small UI-facing seam over an ephemeral LAN pairing
+// receiver session. It keeps UI lifecycle tests independent of real sockets.
+type PairReceiver interface {
+	State() lanpairing.Snapshot
+	Events() <-chan lanpairing.Event
+	Close() error
+}
+
+// PairReceiverFactory starts a receiver session for one ViewReceivePair visit.
+type PairReceiverFactory func(context.Context, lanpairing.Options) (PairReceiver, error)
+
+// LANReceiverFactory adapts the production lanpairing engine to PairReceiver.
+func LANReceiverFactory(ctx context.Context, opts lanpairing.Options) (PairReceiver, error) {
+	return lanpairing.Start(ctx, opts)
 }
 
 type loadOutcome struct {
@@ -148,15 +164,17 @@ type App struct {
 	pairCode  *input.TextInput
 	pairing   bool
 
-	// Camera QR scanner state (ViewScanQR)
-	scanner      camera.Scanner
-	scanTimeout  time.Duration
-	scanMu       sync.Mutex
-	scanGen      uint64
-	scanCancel   context.CancelFunc
-	scanFrame    *camera.Frame
-	scanWG       sync.WaitGroup
-	scanShutdown bool
+	// LAN pairing receiver state (ViewReceivePair)
+	receiverFactory  PairReceiverFactory
+	receiveTimeout   time.Duration
+	receiveMu        sync.Mutex
+	receiveGen       uint64
+	receiveCancel    context.CancelFunc
+	receiveSession   PairReceiver
+	receiveSnapshot  lanpairing.Snapshot
+	receiveRemaining time.Duration
+	receiveWG        sync.WaitGroup
+	receiveShutdown  bool
 
 	// Settings & Help state
 	settingsTab      int // 0=config, 1=help
@@ -184,18 +202,18 @@ func NewApp(svc orca.Service, cfg config.Config, cfgPath string, font *render.Fo
 		font = render.LoadFont(cfg.FontPath, cfg.FontSize)
 	}
 	return &App{
-		svc:           svc,
-		cfg:           cfg,
-		cfgPath:       cfgPath,
-		font:          font,
-		view:          ViewHome,
-		dirty:         true,
-		chatAtBottom:  true,
-		chatInput:     input.NewTextInput(400),
-		pairName:      input.NewTextInput(48),
-		pairCode:      input.NewTextInput(1024),
-		settingsInput: input.NewTextInput(256),
-		scanTimeout:   defaultScanTimeout,
+		svc:            svc,
+		cfg:            cfg,
+		cfgPath:        cfgPath,
+		font:           font,
+		view:           ViewHome,
+		dirty:          true,
+		chatAtBottom:   true,
+		chatInput:      input.NewTextInput(400),
+		pairName:       input.NewTextInput(48),
+		pairCode:       input.NewTextInput(1024),
+		settingsInput:  input.NewTextInput(256),
+		receiveTimeout: defaultReceiveTimeout,
 		envs: []orca.Environment{
 			{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true},
 		},
@@ -211,16 +229,16 @@ func (a *App) SetProvisioner(p orca.Provisioner, explicitBin bool, onBinResolved
 	a.onBinResolved = onBinResolved
 }
 
-// SetScanner attaches the camera QR scanner used by ViewPair and ViewScanQR.
-// Leaving it nil (e.g. --demo mode or unit tests) degrades gracefully to manual entry.
-func (a *App) SetScanner(s camera.Scanner) {
-	a.scanner = s
+// SetReceiver attaches the LAN pairing receiver seam used by ViewPair and
+// ViewReceivePair. Leaving it nil degrades gracefully to manual entry.
+func (a *App) SetReceiver(factory PairReceiverFactory) {
+	a.receiverFactory = factory
 }
 
-// SetScanTimeout configures the inactivity timeout for ViewScanQR (default 60s).
-func (a *App) SetScanTimeout(d time.Duration) {
+// SetReceiveTimeout configures the bounded ViewReceivePair lifetime.
+func (a *App) SetReceiveTimeout(d time.Duration) {
 	if d > 0 {
-		a.scanTimeout = d
+		a.receiveTimeout = d
 	}
 }
 
@@ -324,7 +342,7 @@ func (a *App) applyBinIfCurrent(gen uint64, binPath string) bool {
 }
 
 func (a *App) cancelActiveOps() {
-	a.cancelActiveScan()
+	a.cancelActiveReceiver()
 	a.cancelActiveInstall()
 	a.resolveMu.Lock()
 	cancel := a.resolveCancel
@@ -335,17 +353,17 @@ func (a *App) cancelActiveOps() {
 	}
 }
 
-// Shutdown cancels active background operations (including camera QR scanning)
-// and waits briefly for camera cleanup to complete before process exit.
+// Shutdown cancels active background operations (including the LAN receiver)
+// and waits briefly for listener/session cleanup before process exit.
 func (a *App) Shutdown() {
-	a.scanMu.Lock()
-	a.scanShutdown = true
-	a.scanMu.Unlock()
+	a.receiveMu.Lock()
+	a.receiveShutdown = true
+	a.receiveMu.Unlock()
 	a.cancelActiveOps()
 
 	done := make(chan struct{})
 	go func() {
-		a.scanWG.Wait()
+		a.receiveWG.Wait()
 		close(done)
 	}()
 	select {
@@ -710,8 +728,8 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 		if res.gen != 0 && res.gen != a.currentResolveGen() {
 			return
 		}
-	case "scan_frame", "scan_code", "scan_err", "scan_timeout":
-		if res.gen == 0 || res.gen != a.currentScanGen() || a.view != ViewScanQR {
+	case "receive_event", "receive_tick":
+		if res.gen == 0 || res.gen != a.currentReceiveGen() || a.view != ViewReceivePair {
 			return
 		}
 	}
@@ -1014,39 +1032,76 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 		} else {
 			a.setStatus("回复已送达")
 		}
-	case "scan_frame":
-		a.scanFrame = res.scanFrame
-	case "scan_code":
-		parsed, err := orca.ParseRuntimePairingCode(res.scanCode)
-		if err != nil {
-			if errors.Is(err, orca.ErrMobileOnlyPairingCode) {
-				a.setError("手机端码不支持，请用 orca pair 链接转二维码")
-			} else {
-				a.setError("非有效 Orca 配对码，请重新对准")
-			}
+	case "receive_tick":
+		a.receiveRemaining = res.receiveRemaining
+	case "receive_event":
+		if res.receiveEvent != nil {
+			a.handleReceiveEvent(*res.receiveEvent)
+		}
+	}
+}
+
+func (a *App) handleReceiveEvent(ev lanpairing.Event) {
+	switch ev.Type {
+	case lanpairing.EventReady:
+		a.receiveSnapshot = ev.Snapshot
+		a.receiveRemaining = ev.Snapshot.Remaining(time.Now())
+		a.setStatus("请在电脑打开局域网网址并提交 Runtime Pairing Code")
+	case lanpairing.EventReceived:
+		if ev.Receipt == nil || ev.Receipt.PairingCode == nil ||
+			strings.TrimSpace(ev.Receipt.PairingCode.Code) == "" {
+			a.cancelActiveReceiver()
+			a.view = ViewPair
+			a.pairFocus = pairFocusReceive
+			a.setError("收到的配对码无效，请重试")
 			return
 		}
-		a.cancelActiveScan()
+		parsed := ev.Receipt.PairingCode
+		a.cancelActiveReceiver()
 		a.pairCode.SetValue(parsed.Code)
-		if strings.TrimSpace(a.pairName.Value()) == "" && parsed.SuggestedName != "" {
-			a.pairName.SetValue(parsed.SuggestedName)
+		preferredName := strings.TrimSpace(ev.Receipt.Name)
+		if !ev.Receipt.ExplicitName {
+			preferredName = strings.TrimSpace(parsed.SuggestedName)
+		}
+		if strings.TrimSpace(a.pairName.Value()) == "" && preferredName != "" {
+			a.pairName.SetValue(preferredName)
 		}
 		a.view = ViewPair
 		a.pairFocus = pairFocusSubmit
-		a.setStatus("扫码成功，按 Enter 确认配对")
-	case "scan_timeout":
-		a.cancelActiveScan()
+		a.setStatus("接收成功，按 Enter 确认配对")
+	case lanpairing.EventFatal:
+		a.cancelActiveReceiver()
 		a.view = ViewPair
-		a.pairFocus = pairFocusScan
-		a.setStatus("扫码已超时，按 Enter 可重试")
-	case "scan_err":
-		a.cancelActiveScan()
-		a.view = ViewPair
-		msg := "摄像头异常"
-		if res.err != nil && strings.TrimSpace(res.err.Error()) != "" {
-			msg = "摄像头异常: " + res.err.Error()
+		a.pairFocus = pairFocusReceive
+		msg := "局域网接收异常"
+		if ev.Err != nil && strings.TrimSpace(ev.Err.Error()) != "" {
+			msg += ": " + ev.Err.Error()
 		}
 		a.setError(msg)
+	case lanpairing.EventClosed:
+		switch ev.Reason {
+		case lanpairing.CloseReasonTimeout:
+			a.cancelActiveReceiver()
+			a.view = ViewPair
+			a.pairFocus = pairFocusReceive
+			a.setStatus("接收已超时，按 Enter 可重试")
+		case lanpairing.CloseReasonFailed:
+			a.cancelActiveReceiver()
+			a.view = ViewPair
+			a.pairFocus = pairFocusReceive
+			msg := "局域网接收异常"
+			if ev.Err != nil && strings.TrimSpace(ev.Err.Error()) != "" {
+				msg += ": " + ev.Err.Error()
+			}
+			a.setError(msg)
+		case lanpairing.CloseReasonReceived:
+			// EventReceived owns receipt routing and invalidates this generation.
+		case lanpairing.CloseReasonCanceled, lanpairing.CloseReasonClosed:
+			a.cancelActiveReceiver()
+			a.view = ViewPair
+			a.pairFocus = pairFocusReceive
+			a.setStatus("局域网接收已结束")
+		}
 	}
 }
 
@@ -1077,7 +1132,7 @@ func (a *App) HandleEvent(ctx context.Context, ev input.Event) {
 
 	// Global Help/Settings toggle: F1 or dedicated Help key (fn+H on CardputerZero)
 	if k.Code == input.KeyF1 || k.Code == input.KeyHelp || (k.Mods&input.ModAlt != 0 && unicode.ToLower(k.Rune) == 'h') {
-		if !a.installMode && !a.uninstalling && !a.uninstallConfirm && a.view != ViewScanQR {
+		if !a.installMode && !a.uninstalling && !a.uninstallConfirm && a.view != ViewReceivePair {
 			a.toggleSettings(1)
 		}
 		return
@@ -1090,8 +1145,8 @@ func (a *App) HandleEvent(ctx context.Context, ev input.Event) {
 		a.handleChatKey(ctx, k)
 	case ViewPair:
 		a.handlePairKey(ctx, k)
-	case ViewScanQR:
-		a.handleScanQRKey(k)
+	case ViewReceivePair:
+		a.handleReceivePairKey(k)
 	case ViewSettings:
 		a.handleSettingsKey(ctx, k)
 	case ViewInstall:
@@ -1399,74 +1454,49 @@ func (a *App) submitChatMessage(ctx context.Context) {
 	}()
 }
 
-func (a *App) scannerAvailable() bool {
-	if a.scanner == nil {
-		return false
-	}
-	ok, _ := a.scanner.Available()
-	return ok
+func (a *App) receiverConfigured() bool {
+	return a.receiverFactory != nil
 }
 
 func (a *App) defaultPairFocus() int {
-	if a.scannerAvailable() {
-		return pairFocusScan
+	if a.receiverConfigured() {
+		return pairFocusReceive
 	}
 	return pairFocusName
 }
 
-func (a *App) beginScanOp(parent context.Context) (context.Context, context.CancelFunc, uint64) {
-	a.scanMu.Lock()
-	defer a.scanMu.Unlock()
-	if a.scanCancel != nil {
-		a.scanCancel()
-		a.scanCancel = nil
-	}
-	a.scanGen++
-	gen := a.scanGen
-	timeout := a.scanTimeout
-	if timeout <= 0 {
-		timeout = defaultScanTimeout
-	}
-	scanCtx, cancel := context.WithTimeout(parent, timeout)
-	a.scanCancel = cancel
-	return scanCtx, cancel, gen
+func (a *App) currentReceiveGen() uint64 {
+	a.receiveMu.Lock()
+	defer a.receiveMu.Unlock()
+	return a.receiveGen
 }
 
-func (a *App) currentScanGen() uint64 {
-	a.scanMu.Lock()
-	defer a.scanMu.Unlock()
-	return a.scanGen
-}
+func (a *App) cancelActiveReceiver() {
+	a.receiveMu.Lock()
+	a.receiveGen++
+	cancel := a.receiveCancel
+	session := a.receiveSession
+	a.receiveCancel = nil
+	a.receiveSession = nil
+	a.receiveSnapshot = lanpairing.Snapshot{}
+	a.receiveRemaining = 0
+	a.receiveMu.Unlock()
 
-func (a *App) cancelActiveScan() {
-	a.scanMu.Lock()
-	a.scanGen++
-	cancel := a.scanCancel
-	a.scanCancel = nil
-	a.scanMu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
-	a.scanFrame = nil
+	if session != nil {
+		_ = session.Close()
+	}
 }
 
-func (a *App) startQRScan(ctx context.Context) {
-	if !a.requireCLIReady() {
+func (a *App) startReceiver(ctx context.Context) {
+	if !a.requireCLIReady() || a.pairing {
 		return
 	}
-	if a.pairing {
-		return
-	}
-	if a.scanner == nil {
-		a.setError("当前设备未检测到可用摄像头")
-		return
-	}
-	if ok, reason := a.scanner.Available(); !ok {
-		msg := strings.TrimSpace(reason)
-		if msg == "" {
-			msg = "当前设备未检测到可用摄像头"
-		}
-		a.setError(msg)
+	factory := a.receiverFactory
+	if factory == nil {
+		a.setError("当前设备不支持局域网接收，请手动填写配对码")
 		return
 	}
 
@@ -1474,110 +1504,113 @@ func (a *App) startQRScan(ctx context.Context) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
-	a.scanMu.Lock()
-	if a.scanShutdown {
-		a.scanMu.Unlock()
+
+	a.cancelActiveReceiver()
+	a.receiveMu.Lock()
+	if a.receiveShutdown {
+		a.receiveMu.Unlock()
 		return
 	}
-	a.scanWG.Add(1)
-	a.scanMu.Unlock()
+	receiveCtx, cancel := context.WithCancel(parentCtx)
+	a.receiveGen++
+	gen := a.receiveGen
+	a.receiveCancel = cancel
+	a.receiveWG.Add(1)
+	a.receiveMu.Unlock()
 
-	scanCtx, cancel, gen := a.beginScanOp(parentCtx)
-	events, err := a.scanner.Start(scanCtx)
+	session, err := factory(receiveCtx, lanpairing.Options{Lifetime: a.receiveTimeout})
 	if err != nil {
-		a.cancelActiveScan()
-		a.scanWG.Done()
-		a.setError("摄像头异常: " + err.Error())
+		cancel()
+		a.receiveMu.Lock()
+		if a.receiveCancel != nil {
+			a.receiveCancel = nil
+		}
+		a.receiveGen++
+		a.receiveMu.Unlock()
+		a.receiveWG.Done()
+		a.setError("无法启动局域网接收: " + err.Error())
 		return
 	}
 
-	a.scanFrame = nil
-	a.view = ViewScanQR
+	a.receiveMu.Lock()
+	if a.receiveShutdown || a.receiveGen != gen {
+		a.receiveMu.Unlock()
+		cancel()
+		_ = session.Close()
+		a.receiveWG.Done()
+		return
+	}
+	a.receiveSession = session
+	a.receiveMu.Unlock()
+
+	snapshot := session.State()
+	a.receiveMu.Lock()
+	a.receiveSnapshot = snapshot
+	a.receiveRemaining = snapshot.Remaining(time.Now())
+	a.receiveMu.Unlock()
+	a.view = ViewReceivePair
 	a.statusError = false
 	a.statusText = ""
 	a.dirty = true
 
 	go func() {
-		defer a.scanWG.Done()
-		defer func() {
-			drainTimer := time.NewTimer(900 * time.Millisecond)
-			defer drainTimer.Stop()
-			for {
-				select {
-				case _, ok := <-events:
-					if !ok {
-						return
-					}
-				case <-drainTimer.C:
-					return
-				}
-			}
-		}()
+		defer a.receiveWG.Done()
 		defer cancel()
 
-		sendReliable := func(res asyncResult) {
+		send := func(res asyncResult) bool {
 			select {
 			case a.resultsCh <- res:
-			case <-parentCtx.Done():
-			}
-		}
-		emitTimeoutIfExpired := func() bool {
-			if errors.Is(scanCtx.Err(), context.DeadlineExceeded) {
-				sendReliable(asyncResult{kind: "scan_timeout", gen: gen})
 				return true
+			case <-receiveCtx.Done():
+				return false
 			}
-			return false
 		}
 
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		events := session.Events()
 		for {
 			select {
-			case <-scanCtx.Done():
-				emitTimeoutIfExpired()
+			case <-receiveCtx.Done():
 				return
+			case <-ticker.C:
+				if !send(asyncResult{
+					kind:             "receive_tick",
+					gen:              gen,
+					receiveRemaining: session.State().Remaining(time.Now()),
+				}) {
+					return
+				}
 			case ev, ok := <-events:
 				if !ok {
-					if !emitTimeoutIfExpired() && scanCtx.Err() == nil {
-						sendReliable(asyncResult{
-							kind: "scan_err",
-							gen:  gen,
-							err:  errors.New("摄像头视频流已结束"),
-						})
-					}
+					send(asyncResult{
+						kind: "receive_event",
+						gen:  gen,
+						receiveEvent: &lanpairing.Event{
+							Type:   lanpairing.EventFatal,
+							Err:    errors.New("局域网接收事件流已结束"),
+							Reason: lanpairing.CloseReasonFailed,
+						},
+					})
 					return
 				}
-				if ev.Err != nil {
-					if !emitTimeoutIfExpired() && scanCtx.Err() == nil {
-						sendReliable(asyncResult{kind: "scan_err", gen: gen, err: ev.Err})
-					}
+				event := ev
+				if !send(asyncResult{kind: "receive_event", gen: gen, receiveEvent: &event}) {
 					return
 				}
-				if ev.Code != "" {
-					select {
-					case a.resultsCh <- asyncResult{kind: "scan_code", gen: gen, scanCode: ev.Code}:
-					case <-scanCtx.Done():
-						emitTimeoutIfExpired()
-						return
-					}
-				}
-				if ev.Frame != nil {
-					// Leave headroom in resultsCh so 15fps preview bursts never block
-					// scan_code / scan_err / scan_timeout or other terminal results.
-					if len(a.resultsCh) < cap(a.resultsCh)-8 {
-						select {
-						case a.resultsCh <- asyncResult{kind: "scan_frame", gen: gen, scanFrame: ev.Frame}:
-						default:
-						}
-					}
+				if event.Type == lanpairing.EventClosed {
+					return
 				}
 			}
 		}
 	}()
 }
 
-func (a *App) handleScanQRKey(k input.KeyEvent) {
+func (a *App) handleReceivePairKey(k input.KeyEvent) {
 	if k.Code == input.KeyEscape {
-		a.cancelActiveScan()
+		a.cancelActiveReceiver()
 		a.view = ViewPair
+		a.pairFocus = pairFocusReceive
 		a.statusError = false
 		a.statusText = ""
 		a.dirty = true
@@ -1608,7 +1641,7 @@ func (a *App) handlePairKey(ctx context.Context, k input.KeyEvent) {
 	}
 	if k.Code == input.KeyF2 {
 		if !a.pairing {
-			a.startQRScan(ctx)
+			a.startReceiver(ctx)
 		}
 		return
 	}
@@ -1623,12 +1656,12 @@ func (a *App) handlePairKey(ctx context.Context, k input.KeyEvent) {
 		return
 	case input.KeyLeft:
 		if a.pairFocus == pairFocusSubmit {
-			a.pairFocus = pairFocusScan
+			a.pairFocus = pairFocusReceive
 			a.dirty = true
 			return
 		}
 	case input.KeyRight:
-		if a.pairFocus == pairFocusScan {
+		if a.pairFocus == pairFocusReceive {
 			a.pairFocus = pairFocusSubmit
 			a.dirty = true
 			return
@@ -1640,8 +1673,8 @@ func (a *App) handlePairKey(ctx context.Context, k input.KeyEvent) {
 			a.dirty = true
 		case pairFocusCode:
 			a.submitPair(ctx)
-		case pairFocusScan:
-			a.startQRScan(ctx)
+		case pairFocusReceive:
+			a.startReceiver(ctx)
 		case pairFocusSubmit:
 			a.submitPair(ctx)
 		}

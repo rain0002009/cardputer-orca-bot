@@ -90,31 +90,6 @@ func (c *Canvas) FillRect(x, y, w, h int, col color.RGBA) {
 	}
 }
 
-// BlitRGBA copies a tightly packed srcW x srcH RGBA image onto the canvas at
-// (dstX, dstY), clipping safely to the 320x170 framebuffer bounds with fast
-// row copies and zero per-pixel allocations.
-func (c *Canvas) BlitRGBA(dstX, dstY, srcW, srcH int, rgba []byte) {
-	if srcW <= 0 || srcH <= 0 || len(rgba) < srcW*srcH*4 {
-		return
-	}
-	x0 := maxInt(dstX, 0)
-	y0 := maxInt(dstY, 0)
-	x1 := minInt(dstX+srcW, ScreenWidth)
-	y1 := minInt(dstY+srcH, ScreenHeight)
-	if x0 >= x1 || y0 >= y1 {
-		return
-	}
-
-	copyBytes := (x1 - x0) * 4
-	srcStartX := (x0 - dstX) * 4
-	srcStride := srcW * 4
-	for y := y0; y < y1; y++ {
-		srcOff := (y-dstY)*srcStride + srcStartX
-		dstOff := c.Img.PixOffset(x0, y)
-		copy(c.Img.Pix[dstOff:dstOff+copyBytes], rgba[srcOff:srcOff+copyBytes])
-	}
-}
-
 // FillRoundedRect fills a rectangle with small crisp corners (radius 1..4).
 func (c *Canvas) FillRoundedRect(x, y, w, h, r int, col color.RGBA) {
 	if w <= 0 || h <= 0 {
