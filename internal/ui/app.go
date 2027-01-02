@@ -13,6 +13,7 @@ import (
 
 	"github.com/wuji/cardputer-orca-bot/internal/config"
 	"github.com/wuji/cardputer-orca-bot/internal/input"
+	"github.com/wuji/cardputer-orca-bot/internal/lanpairing"
 	"github.com/wuji/cardputer-orca-bot/internal/orca"
 	"github.com/wuji/cardputer-orca-bot/internal/render"
 )
@@ -24,8 +25,19 @@ const (
 	ViewHome View = iota
 	ViewChat
 	ViewPair
+	ViewReceivePair
 	ViewSettings
 	ViewInstall
+)
+
+const defaultReceiveTimeout = lanpairing.DefaultLifetime
+
+const (
+	pairFocusName = iota
+	pairFocusCode
+	pairFocusReceive
+	pairFocusSubmit
+	pairFocusCount
 )
 
 // ChatListItem flattens a Bot and one of its Chats for quick 1-click selection
@@ -43,25 +55,43 @@ type ChatListItem struct {
 }
 
 type asyncResult struct {
-	kind          string
-	gen           uint64
-	envs          []orca.Environment
-	items         []ChatListItem
-	transcript    *orca.Transcript
-	envName       string
-	sessionID     string
-	statusMsg     string
-	err           error
-	resolveErr    error
-	resolution    orca.Resolution
-	hasResolution bool
-	progress      orca.InstallProgress
-	cancelled     bool
-	fromSettings  bool
-	autoOpenPair  bool
-	unpaired      bool
-	resetOrcaBin  bool
-	loadErr       error
+	kind             string
+	gen              uint64
+	envs             []orca.Environment
+	items            []ChatListItem
+	transcript       *orca.Transcript
+	envName          string
+	sessionID        string
+	statusMsg        string
+	err              error
+	resolveErr       error
+	resolution       orca.Resolution
+	hasResolution    bool
+	progress         orca.InstallProgress
+	cancelled        bool
+	fromSettings     bool
+	autoOpenPair     bool
+	unpaired         bool
+	resetOrcaBin     bool
+	loadErr          error
+	receiveEvent     *lanpairing.Event
+	receiveRemaining time.Duration
+}
+
+// PairReceiver is the small UI-facing seam over an ephemeral LAN pairing
+// receiver session. It keeps UI lifecycle tests independent of real sockets.
+type PairReceiver interface {
+	State() lanpairing.Snapshot
+	Events() <-chan lanpairing.Event
+	Close() error
+}
+
+// PairReceiverFactory starts a receiver session for one ViewReceivePair visit.
+type PairReceiverFactory func(context.Context, lanpairing.Options) (PairReceiver, error)
+
+// LANReceiverFactory adapts the production lanpairing engine to PairReceiver.
+func LANReceiverFactory(ctx context.Context, opts lanpairing.Options) (PairReceiver, error) {
+	return lanpairing.Start(ctx, opts)
 }
 
 type loadOutcome struct {
@@ -129,10 +159,22 @@ type App struct {
 	sending      bool
 
 	// Pair environment form state
-	pairFocus int // 0=name, 1=code, 2=submit
+	pairFocus int // pairFocusName..pairFocusSubmit
 	pairName  *input.TextInput
 	pairCode  *input.TextInput
 	pairing   bool
+
+	// LAN pairing receiver state (ViewReceivePair)
+	receiverFactory  PairReceiverFactory
+	receiveTimeout   time.Duration
+	receiveMu        sync.Mutex
+	receiveGen       uint64
+	receiveCancel    context.CancelFunc
+	receiveSession   PairReceiver
+	receiveSnapshot  lanpairing.Snapshot
+	receiveRemaining time.Duration
+	receiveWG        sync.WaitGroup
+	receiveShutdown  bool
 
 	// Settings & Help state
 	settingsTab      int // 0=config, 1=help
@@ -160,17 +202,18 @@ func NewApp(svc orca.Service, cfg config.Config, cfgPath string, font *render.Fo
 		font = render.LoadFont(cfg.FontPath, cfg.FontSize)
 	}
 	return &App{
-		svc:           svc,
-		cfg:           cfg,
-		cfgPath:       cfgPath,
-		font:          font,
-		view:          ViewHome,
-		dirty:         true,
-		chatAtBottom:  true,
-		chatInput:     input.NewTextInput(400),
-		pairName:      input.NewTextInput(48),
-		pairCode:      input.NewTextInput(256),
-		settingsInput: input.NewTextInput(256),
+		svc:            svc,
+		cfg:            cfg,
+		cfgPath:        cfgPath,
+		font:           font,
+		view:           ViewHome,
+		dirty:          true,
+		chatAtBottom:   true,
+		chatInput:      input.NewTextInput(400),
+		pairName:       input.NewTextInput(48),
+		pairCode:       input.NewTextInput(1024),
+		settingsInput:  input.NewTextInput(256),
+		receiveTimeout: defaultReceiveTimeout,
 		envs: []orca.Environment{
 			{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true},
 		},
@@ -184,6 +227,19 @@ func (a *App) SetProvisioner(p orca.Provisioner, explicitBin bool, onBinResolved
 	a.provisioner = p
 	a.explicitBin = explicitBin
 	a.onBinResolved = onBinResolved
+}
+
+// SetReceiver attaches the LAN pairing receiver seam used by ViewPair and
+// ViewReceivePair. Leaving it nil degrades gracefully to manual entry.
+func (a *App) SetReceiver(factory PairReceiverFactory) {
+	a.receiverFactory = factory
+}
+
+// SetReceiveTimeout configures the bounded ViewReceivePair lifetime.
+func (a *App) SetReceiveTimeout(d time.Duration) {
+	if d > 0 {
+		a.receiveTimeout = d
+	}
 }
 
 // Resolution returns the latest Orca CLI resolution state.
@@ -286,6 +342,7 @@ func (a *App) applyBinIfCurrent(gen uint64, binPath string) bool {
 }
 
 func (a *App) cancelActiveOps() {
+	a.cancelActiveReceiver()
 	a.cancelActiveInstall()
 	a.resolveMu.Lock()
 	cancel := a.resolveCancel
@@ -293,6 +350,25 @@ func (a *App) cancelActiveOps() {
 	a.resolveMu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+}
+
+// Shutdown cancels active background operations (including the LAN receiver)
+// and waits briefly for listener/session cleanup before process exit.
+func (a *App) Shutdown() {
+	a.receiveMu.Lock()
+	a.receiveShutdown = true
+	a.receiveMu.Unlock()
+	a.cancelActiveOps()
+
+	done := make(chan struct{})
+	go func() {
+		a.receiveWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
 	}
 }
 
@@ -652,6 +728,10 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 		if res.gen != 0 && res.gen != a.currentResolveGen() {
 			return
 		}
+	case "receive_event", "receive_tick":
+		if res.gen == 0 || res.gen != a.currentReceiveGen() || a.view != ViewReceivePair {
+			return
+		}
 	}
 
 	a.dirty = true
@@ -761,7 +841,7 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 			}
 		} else if res.autoOpenPair {
 			a.view = ViewPair
-			a.pairFocus = 0
+			a.pairFocus = a.defaultPairFocus()
 			a.setStatus("Orca CLI 已就绪，请配对远程主机")
 		} else {
 			a.view = ViewHome
@@ -952,6 +1032,76 @@ func (a *App) HandleAsyncResult(res asyncResult) {
 		} else {
 			a.setStatus("回复已送达")
 		}
+	case "receive_tick":
+		a.receiveRemaining = res.receiveRemaining
+	case "receive_event":
+		if res.receiveEvent != nil {
+			a.handleReceiveEvent(*res.receiveEvent)
+		}
+	}
+}
+
+func (a *App) handleReceiveEvent(ev lanpairing.Event) {
+	switch ev.Type {
+	case lanpairing.EventReady:
+		a.receiveSnapshot = ev.Snapshot
+		a.receiveRemaining = ev.Snapshot.Remaining(time.Now())
+		a.setStatus("请在电脑打开局域网网址并提交 Runtime Pairing Code")
+	case lanpairing.EventReceived:
+		if ev.Receipt == nil || ev.Receipt.PairingCode == nil ||
+			strings.TrimSpace(ev.Receipt.PairingCode.Code) == "" {
+			a.cancelActiveReceiver()
+			a.view = ViewPair
+			a.pairFocus = pairFocusReceive
+			a.setError("收到的配对码无效，请重试")
+			return
+		}
+		parsed := ev.Receipt.PairingCode
+		a.cancelActiveReceiver()
+		a.pairCode.SetValue(parsed.Code)
+		preferredName := strings.TrimSpace(ev.Receipt.Name)
+		if !ev.Receipt.ExplicitName {
+			preferredName = strings.TrimSpace(parsed.SuggestedName)
+		}
+		if strings.TrimSpace(a.pairName.Value()) == "" && preferredName != "" {
+			a.pairName.SetValue(preferredName)
+		}
+		a.view = ViewPair
+		a.pairFocus = pairFocusSubmit
+		a.setStatus("接收成功，按 Enter 确认配对")
+	case lanpairing.EventFatal:
+		a.cancelActiveReceiver()
+		a.view = ViewPair
+		a.pairFocus = pairFocusReceive
+		msg := "局域网接收异常"
+		if ev.Err != nil && strings.TrimSpace(ev.Err.Error()) != "" {
+			msg += ": " + ev.Err.Error()
+		}
+		a.setError(msg)
+	case lanpairing.EventClosed:
+		switch ev.Reason {
+		case lanpairing.CloseReasonTimeout:
+			a.cancelActiveReceiver()
+			a.view = ViewPair
+			a.pairFocus = pairFocusReceive
+			a.setStatus("接收已超时，按 Enter 可重试")
+		case lanpairing.CloseReasonFailed:
+			a.cancelActiveReceiver()
+			a.view = ViewPair
+			a.pairFocus = pairFocusReceive
+			msg := "局域网接收异常"
+			if ev.Err != nil && strings.TrimSpace(ev.Err.Error()) != "" {
+				msg += ": " + ev.Err.Error()
+			}
+			a.setError(msg)
+		case lanpairing.CloseReasonReceived:
+			// EventReceived owns receipt routing and invalidates this generation.
+		case lanpairing.CloseReasonCanceled, lanpairing.CloseReasonClosed:
+			a.cancelActiveReceiver()
+			a.view = ViewPair
+			a.pairFocus = pairFocusReceive
+			a.setStatus("局域网接收已结束")
+		}
 	}
 }
 
@@ -982,7 +1132,7 @@ func (a *App) HandleEvent(ctx context.Context, ev input.Event) {
 
 	// Global Help/Settings toggle: F1 or dedicated Help key (fn+H on CardputerZero)
 	if k.Code == input.KeyF1 || k.Code == input.KeyHelp || (k.Mods&input.ModAlt != 0 && unicode.ToLower(k.Rune) == 'h') {
-		if !a.installMode && !a.uninstalling && !a.uninstallConfirm {
+		if !a.installMode && !a.uninstalling && !a.uninstallConfirm && a.view != ViewReceivePair {
 			a.toggleSettings(1)
 		}
 		return
@@ -995,6 +1145,8 @@ func (a *App) HandleEvent(ctx context.Context, ev input.Event) {
 		a.handleChatKey(ctx, k)
 	case ViewPair:
 		a.handlePairKey(ctx, k)
+	case ViewReceivePair:
+		a.handleReceivePairKey(k)
 	case ViewSettings:
 		a.handleSettingsKey(ctx, k)
 	case ViewInstall:
@@ -1012,10 +1164,12 @@ func (a *App) handleTextCommit(text string) {
 			a.dirty = true
 		}
 	case ViewPair:
-		if a.pairFocus == 0 && a.pairName.InsertText(text) {
-			a.dirty = true
-		} else if a.pairFocus == 1 && a.pairCode.InsertText(text) {
-			a.dirty = true
+		if !a.pairing {
+			if a.pairFocus == pairFocusName && a.pairName.InsertText(text) {
+				a.dirty = true
+			} else if a.pairFocus == pairFocusCode && a.pairCode.InsertText(text) {
+				a.dirty = true
+			}
 		}
 	case ViewSettings:
 		if a.settingsEditing && a.settingsInput.InsertText(text) {
@@ -1300,48 +1454,238 @@ func (a *App) submitChatMessage(ctx context.Context) {
 	}()
 }
 
+func (a *App) receiverConfigured() bool {
+	return a.receiverFactory != nil
+}
+
+func (a *App) defaultPairFocus() int {
+	if a.receiverConfigured() {
+		return pairFocusReceive
+	}
+	return pairFocusName
+}
+
+func (a *App) currentReceiveGen() uint64 {
+	a.receiveMu.Lock()
+	defer a.receiveMu.Unlock()
+	return a.receiveGen
+}
+
+func (a *App) cancelActiveReceiver() {
+	a.receiveMu.Lock()
+	a.receiveGen++
+	cancel := a.receiveCancel
+	session := a.receiveSession
+	a.receiveCancel = nil
+	a.receiveSession = nil
+	a.receiveSnapshot = lanpairing.Snapshot{}
+	a.receiveRemaining = 0
+	a.receiveMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if session != nil {
+		_ = session.Close()
+	}
+}
+
+func (a *App) startReceiver(ctx context.Context) {
+	if !a.requireCLIReady() || a.pairing {
+		return
+	}
+	factory := a.receiverFactory
+	if factory == nil {
+		a.setError("当前设备不支持局域网接收，请手动填写配对码")
+		return
+	}
+
+	parentCtx := ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+
+	a.cancelActiveReceiver()
+	a.receiveMu.Lock()
+	if a.receiveShutdown {
+		a.receiveMu.Unlock()
+		return
+	}
+	receiveCtx, cancel := context.WithCancel(parentCtx)
+	a.receiveGen++
+	gen := a.receiveGen
+	a.receiveCancel = cancel
+	a.receiveWG.Add(1)
+	a.receiveMu.Unlock()
+
+	session, err := factory(receiveCtx, lanpairing.Options{Lifetime: a.receiveTimeout})
+	if err != nil {
+		cancel()
+		a.receiveMu.Lock()
+		if a.receiveCancel != nil {
+			a.receiveCancel = nil
+		}
+		a.receiveGen++
+		a.receiveMu.Unlock()
+		a.receiveWG.Done()
+		a.setError("无法启动局域网接收: " + err.Error())
+		return
+	}
+
+	a.receiveMu.Lock()
+	if a.receiveShutdown || a.receiveGen != gen {
+		a.receiveMu.Unlock()
+		cancel()
+		_ = session.Close()
+		a.receiveWG.Done()
+		return
+	}
+	a.receiveSession = session
+	a.receiveMu.Unlock()
+
+	snapshot := session.State()
+	a.receiveMu.Lock()
+	a.receiveSnapshot = snapshot
+	a.receiveRemaining = snapshot.Remaining(time.Now())
+	a.receiveMu.Unlock()
+	a.view = ViewReceivePair
+	a.statusError = false
+	a.statusText = ""
+	a.dirty = true
+
+	go func() {
+		defer a.receiveWG.Done()
+		defer cancel()
+
+		send := func(res asyncResult) bool {
+			select {
+			case a.resultsCh <- res:
+				return true
+			case <-receiveCtx.Done():
+				return false
+			}
+		}
+
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		events := session.Events()
+		for {
+			select {
+			case <-receiveCtx.Done():
+				return
+			case <-ticker.C:
+				if !send(asyncResult{
+					kind:             "receive_tick",
+					gen:              gen,
+					receiveRemaining: session.State().Remaining(time.Now()),
+				}) {
+					return
+				}
+			case ev, ok := <-events:
+				if !ok {
+					send(asyncResult{
+						kind: "receive_event",
+						gen:  gen,
+						receiveEvent: &lanpairing.Event{
+							Type:   lanpairing.EventFatal,
+							Err:    errors.New("局域网接收事件流已结束"),
+							Reason: lanpairing.CloseReasonFailed,
+						},
+					})
+					return
+				}
+				event := ev
+				if !send(asyncResult{kind: "receive_event", gen: gen, receiveEvent: &event}) {
+					return
+				}
+				if event.Type == lanpairing.EventClosed {
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (a *App) handleReceivePairKey(k input.KeyEvent) {
+	if k.Code == input.KeyEscape {
+		a.cancelActiveReceiver()
+		a.view = ViewPair
+		a.pairFocus = pairFocusReceive
+		a.statusError = false
+		a.statusText = ""
+		a.dirty = true
+	}
+}
+
 func (a *App) openPairView() {
 	if !a.requireCLIReady() {
 		return
 	}
 	a.view = ViewPair
-	a.pairFocus = 0
+	a.pairFocus = a.defaultPairFocus()
+	a.statusError = false
+	a.statusText = ""
 	a.dirty = true
 }
 
 func (a *App) handlePairKey(ctx context.Context, k input.KeyEvent) {
 	if k.Code == input.KeyEscape {
 		a.view = ViewHome
+		a.statusError = false
+		a.statusText = ""
 		if a.provisioner != nil && a.hasResolved && a.resolution.Source != orca.SourceNone && !a.hasRemoteEnvs() && len(a.items) == 0 {
 			a.setStatus("Orca CLI 已就绪，按 5/P 配对远程主机")
 		}
 		a.dirty = true
 		return
 	}
+	if k.Code == input.KeyF2 {
+		if !a.pairing {
+			a.startReceiver(ctx)
+		}
+		return
+	}
 	switch k.Code {
 	case input.KeyTab, input.KeyDown:
-		a.pairFocus = (a.pairFocus + 1) % 3
+		a.pairFocus = (a.pairFocus + 1) % pairFocusCount
 		a.dirty = true
 		return
 	case input.KeyUp:
-		a.pairFocus = (a.pairFocus + 2) % 3
+		a.pairFocus = (a.pairFocus + pairFocusCount - 1) % pairFocusCount
 		a.dirty = true
 		return
-	case input.KeyEnter:
-		if a.pairFocus == 0 {
-			a.pairFocus = 1
+	case input.KeyLeft:
+		if a.pairFocus == pairFocusSubmit {
+			a.pairFocus = pairFocusReceive
 			a.dirty = true
 			return
 		}
-		a.submitPair(ctx)
+	case input.KeyRight:
+		if a.pairFocus == pairFocusReceive {
+			a.pairFocus = pairFocusSubmit
+			a.dirty = true
+			return
+		}
+	case input.KeyEnter:
+		switch a.pairFocus {
+		case pairFocusName:
+			a.pairFocus = pairFocusCode
+			a.dirty = true
+		case pairFocusCode:
+			a.submitPair(ctx)
+		case pairFocusReceive:
+			a.startReceiver(ctx)
+		case pairFocusSubmit:
+			a.submitPair(ctx)
+		}
 		return
 	}
 	if a.pairing {
 		return
 	}
-	if a.pairFocus == 0 && a.pairName.HandleKey(k) {
+	if a.pairFocus == pairFocusName && a.pairName.HandleKey(k) {
 		a.dirty = true
-	} else if a.pairFocus == 1 && a.pairCode.HandleKey(k) {
+	} else if a.pairFocus == pairFocusCode && a.pairCode.HandleKey(k) {
 		a.dirty = true
 	}
 }

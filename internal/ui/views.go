@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"strings"
+	"time"
 
 	"github.com/wuji/cardputer-orca-bot/internal/input"
 	"github.com/wuji/cardputer-orca-bot/internal/orca"
@@ -15,7 +16,7 @@ var helpLines = []string{
 	"【首页 / Bot 列表】",
 	"  方向键 或 F/X: 上下选择会话",
 	"  Z/C / Tab / 4: 切换 Orca 节点",
-	"  5 / P: 配对远程主机 (orca://pair)",
+	"  5 / P: 配对远程主机 (支持 F2 局域网接收)",
 	"  6 / Ctrl+R / F5: 刷新 Bot 列表",
 	"  Enter: 进入选中会话",
 	"  7 / F1 / fn+H: 设置与快捷键帮助",
@@ -39,6 +40,8 @@ func (a *App) Render(c *render.Canvas) {
 		a.renderChat(c)
 	case ViewPair:
 		a.renderPair(c)
+	case ViewReceivePair:
+		a.renderReceivePair(c)
 	case ViewSettings:
 		a.renderSettings(c)
 	case ViewInstall:
@@ -360,39 +363,94 @@ func (a *App) renderPair(c *render.Canvas) {
 	}
 	a.renderHeader(c, "新增远程 Orca 节点", badge)
 
-	// Card container
 	c.FillRoundedRect(8, 24, 304, 122, 2, ColCardBg)
 	c.DrawRect(8, 24, 304, 122, ColBorder)
 
-	a.font.DrawText(c, image.Rect(14, 28, 306, 44), 14, 29, "节点名称 (如 my-server):", ColTextMuted)
-	a.renderTextInputBox(c, 14, 44, 292, 19, a.pairName, "输入本地保存名称", a.pairFocus == 0 && !a.pairing)
+	a.font.DrawText(c, image.Rect(14, 27, 306, 42), 14, 28, "节点名称 (如 my-server):", ColTextMuted)
+	a.renderTextInputBox(c, 14, 43, 292, 19, a.pairName, "输入本地保存名称", a.pairFocus == pairFocusName && !a.pairing)
 
-	a.font.DrawText(c, image.Rect(14, 68, 306, 84), 14, 69, "配对码 (orca://pair?code=...):", ColTextMuted)
-	a.renderTextInputBox(c, 14, 84, 292, 19, a.pairCode, "粘贴或输入 orca://pair 配对码", a.pairFocus == 1 && !a.pairing)
+	a.font.DrawText(c, image.Rect(14, 64, 306, 79), 14, 65, "配对码 (orca://pair?code=...):", ColTextMuted)
+	a.renderTextInputBox(c, 14, 80, 292, 19, a.pairCode, "局域网接收或输入 orca://pair 配对码", a.pairFocus == pairFocusCode && !a.pairing)
 
-	btnCol := ColButtonDim
-	btnBorder := ColBorder
-	if a.pairFocus == 2 {
-		btnCol = ColButtonBg
-		btnBorder = ColFocusBorder
+	// Button row: [局域网接收] (pairFocusReceive) and [确认配对] (pairFocusSubmit)
+	receiveBtnCol := ColButtonDim
+	receiveBtnBorder := ColBorder
+	receiveTxtCol := ColText
+	if a.pairFocus == pairFocusReceive {
+		receiveBtnCol = ColButtonBg
+		receiveBtnBorder = ColFocusBorder
+	} else if !a.receiverConfigured() {
+		receiveTxtCol = ColTextMuted
 	}
-	c.FillRoundedRect(14, 112, 112, 22, 2, btnCol)
-	c.DrawRect(14, 112, 112, 22, btnBorder)
-	btnTxt := "确认配对"
+	c.FillRoundedRect(14, 105, 140, 21, 2, receiveBtnCol)
+	c.DrawRect(14, 105, 140, 21, receiveBtnBorder)
+	receiveTxt := "局域网接收 (F2)"
+	rtw := a.font.MeasureWidth(receiveTxt)
+	a.font.DrawText(c, image.Rect(14, 105, 154, 126), 14+(140-rtw)/2, 108, receiveTxt, receiveTxtCol)
+
+	subBtnCol := ColButtonDim
+	subBtnBorder := ColBorder
+	if a.pairFocus == pairFocusSubmit {
+		subBtnCol = ColButtonBg
+		subBtnBorder = ColFocusBorder
+	}
+	c.FillRoundedRect(162, 105, 144, 21, 2, subBtnCol)
+	c.DrawRect(162, 105, 144, 21, subBtnBorder)
+	subTxt := "确认配对"
 	if a.pairing {
-		btnTxt = "连接中..."
+		subTxt = "连接中..."
 	}
-	tw := a.font.MeasureWidth(btnTxt)
-	a.font.DrawText(c, image.Rect(14, 112, 126, 134), 14+(112-tw)/2, 116, btnTxt, ColText)
+	tw := a.font.MeasureWidth(subTxt)
+	a.font.DrawText(c, image.Rect(162, 105, 306, 126), 162+(144-tw)/2, 108, subTxt, ColText)
 
-	hint := "调用 orca environment add 保存"
-	if a.statusError {
-		a.font.DrawText(c, image.Rect(132, 114, 306, 134), 132, 116, a.font.Truncate(a.statusText, 172), ColError)
+	if !a.statusError && a.statusText != "" {
+		a.font.DrawText(c, image.Rect(14, 129, 306, 144), 14, 130, a.font.Truncate(a.statusText, 290), ColTeal)
 	} else {
-		a.font.DrawText(c, image.Rect(132, 114, 306, 134), 132, 116, a.font.Truncate(hint, 172), ColTextDim)
+		a.font.DrawText(c, image.Rect(14, 129, 306, 144), 14, 130, "调用 orca environment add 保存", ColTextDim)
 	}
 
-	a.renderFooter(c, "Tab切换输入框  Enter确认配对  ESC取消返回")
+	a.renderFooter(c, "Tab切换  F2局域网接收  Enter确认  ESC取消")
+}
+
+func (a *App) renderReceivePair(c *render.Canvas) {
+	const bodyTop = 19
+	c.FillRect(0, bodyTop, render.ScreenWidth, 132, color.RGBA{R: 8, G: 12, B: 20, A: 255})
+	a.renderHeader(c, "局域网接收配对码", "等待提交")
+
+	a.font.DrawText(c, image.Rect(12, 25, 308, 41), 12, 26, "电脑与 CardputerZero 连接同一局域网", ColTextMuted)
+
+	a.font.DrawText(c, image.Rect(12, 44, 308, 58), 12, 45, "接收网址", ColTextDim)
+	urlText := a.receiveSnapshot.URL
+	if urlText == "" {
+		urlText = "正在启动局域网接收..."
+	}
+	urlLines := a.font.WrapText(urlText, 292)
+	for i := 0; i < len(urlLines) && i < 2; i++ {
+		y := 59 + i*a.font.LineHeight()
+		a.font.DrawText(c, image.Rect(12, y, 308, y+a.font.LineHeight()), 12, y, a.font.Truncate(urlLines[i], 292), ColAccent)
+	}
+
+	source := string(a.receiveSnapshot.Source)
+	if source == "" {
+		source = "未知"
+	}
+	meta := fmt.Sprintf("来源 %s   Token %s   剩余 %s", source, a.receiveSnapshot.Token, formatReceiveLifetime(a.receiveRemaining))
+	a.font.DrawText(c, image.Rect(12, 88, 308, 104), 12, 89, a.font.Truncate(meta, 292), ColTeal)
+
+	a.font.DrawText(c, image.Rect(12, 107, 308, 122), 12, 108, "1. 电脑打开网址，粘贴 Runtime Pairing Code", ColText)
+	guide := "2. 或 curl '" + urlText + "?code=<pairing-code>'"
+	a.font.DrawText(c, image.Rect(12, 124, 308, 139), 12, 125, a.font.Truncate(guide, 292), ColTextMuted)
+	a.font.DrawText(c, image.Rect(12, 140, 308, 151), 12, 141, "有效提交后返回本机按 Enter 确认", ColTextDim)
+
+	a.renderFooter(c, "等待电脑提交  ESC取消")
+}
+
+func formatReceiveLifetime(d time.Duration) string {
+	if d <= 0 {
+		return "00:00"
+	}
+	seconds := int((d + time.Second - 1) / time.Second)
+	return fmt.Sprintf("%02d:%02d", seconds/60, seconds%60)
 }
 
 func (a *App) renderSettings(c *render.Canvas) {

@@ -16,6 +16,7 @@
 - **CardputerZero 原生硬件后端**：
   - 显示：自动检测 `APPLAUNCH_LINUX_FBDEV_DEVICE` → `/dev/fb_lcd` → `/dev/fb0`（支持 16-bit RGB565 与 32-bit BGRA，`mmap` + `pwrite` 回退）。
   - 输入：自动识别 TCA8418 键盘（`tca8418c`）及外接 USB 键盘的 `/dev/input/event*` evdev 设备，并在 SSH/终端调试场景下自动回退至 TTY raw mode。
+  - **LAN Pairing Receiver**：配对接收页在设备 LAN 地址启动短时一次性 HTTP 接收器，电脑可打开显示的短网址粘贴 `Runtime Pairing Code`，或通过 GET 查询参数直接提交；有效提交立即关闭接收器，仍需在手持设备按 Enter 手动确认。
 - **非 root 规范与配置持久化**：配置保存于 `$HOME/.config/cardputer-orca-bot/config.json`，不安装 root systemd 服务。
 
 ## 项目结构
@@ -30,6 +31,7 @@ cardputer-orca-bot/
 │   ├── cardputer-orca-bot/       # 主程序入口（CLI 参数、主事件循环、截图导出）
 │   └── genicon/                  # 256x256 程序化图标生成器
 ├── internal/
+│   ├── lanpairing/               # 短时一次性 LAN HTTP 配对码接收器
 │   ├── config/                   # $HOME/.config/cardputer-orca-bot/config.json 读写与校验
 │   ├── input/                    # 统一事件模型、TextInput 编辑器与未来语音输入扩展接口
 │   ├── orca/                     # CommandRunner 抽象、Orca CLI JSON 客户端、DemoClient
@@ -104,6 +106,31 @@ CardputerZero App 启动时会自动按优先级探测本机 `Orca CLI`（显式
 
 3. 确保运行用户拥有访问 `/dev/fb0`（`video` 组）与 `/dev/input/event*`（`input` 组）的权限（CardputerZero 默认桌面/APPLaunch 用户已配置）。
 
+### 局域网接收配对远程主机（推荐）
+
+无需在 CardputerZero 小键盘手打长 `orca://pair?code=...` 字符串，通过同一局域网内的临时 HTTP 接收器传递 **Runtime Pairing Code**：
+
+1. **在 CardputerZero 打开局域网接收页**
+   - 在首页按 `5` / `P`（或首次安装 `Managed Orca CLI` 后自动进入配对页），选择 **局域网接收 (F2)** 并按 `Enter`（也可在配对页任意位置直接按 `F2`）。
+   - 320×170 屏幕会显示短时一次性网址（如 `http://192.168.1.20:18765/a7k2`）、4 字符 Token、地址来源和剩余有效期。接收器默认在 3 分钟后关闭，按 `ESC`、退出应用或关闭接收页都会立即释放监听端口。
+   - Linux 设备未检测到可用 LAN IPv4 时会显示友好错误并保持手动输入可用；Windows 等本地开发环境可回退到 `127.0.0.1`。
+
+2. **在同一局域网的电脑/服务器提交配对码**
+   - 请务必使用 `orca pair`（或 Orca Desktop 的 **Remote Orca Servers**）生成的 **`Runtime Pairing Code`**。接收器使用 `ParseRuntimePairingCode` 校验内容；`orca pair --mobile` 的 `mobile` 作用域码和无效内容会返回 HTTP 400，接收器保持打开以便重试。
+   - 打开屏幕上的网址，在内置表单中粘贴配对码，并可选填写节点名称后提交。
+   - 也可从 `orca pair` 输出提取链接并直接发起 GET 查询：
+
+     ```bash
+     CODE="$(orca pair | grep -o 'orca://pair[^[:space:]]*' | head -n1)"
+     curl --get --data-urlencode "code=$CODE" --data-urlencode "name=my-server" "http://192.168.1.20:18765/a7k2"
+     ```
+
+   - 已有完整配对码时，也可按 `?code=<pairing-code>[&name=<host-name>]` 追加到一次性网址。显式 `name` 优先于配对码中的 `SuggestedName`，但不会覆盖 CardputerZero 上已经输入的节点名称。
+
+3. **回到 CardputerZero 手动确认**
+   - 有效提交会立即关闭接收器并返回配对页，自动填入配对码和可用的节点名称，将焦点切换到 **确认配对**。
+   - 按 `Enter` 后才会调用一次 `orca environment add` 完成配对；HTTP 接收成功本身绝不修改 Orca 环境。
+
 ## 交叉编译 ARM64 与 `.deb` 打包部署
 
 ### 1. 交叉编译 Linux ARM64 二进制
@@ -159,6 +186,10 @@ sudo dpkg -i cardputer-orca-bot_0.1.0-1_arm64.deb
 | 首页 (Bot 列表) | `7` / `S` | 打开系统配置 |
 | 首页 (Bot 列表) | `Enter` | 进入选中的 Bot 会话 |
 | 首页 (Bot 列表) | `ESC`（2 秒内连按两次） | 退出应用 |
+| 配对界面 | `F2` / 选中「局域网接收」按 `Enter` | 启动短时 LAN HTTP 配对码接收器（3 分钟自动超时） |
+| 配对界面 | `Tab` / `↑` / `↓` | 在节点名称、配对码、局域网接收、确认配对间切换焦点 |
+| 配对界面 | `Enter` / `ESC` | 确认当前项（提交配对或打开接收器）/ 返回首页 |
+| 局域网接收界面 | `ESC` / `Ctrl+Q` | 立即关闭接收器返回配对页 / 立即退出应用 |
 | 聊天界面 | 键盘字符 + `Enter` | 发送消息并等待 Bot 回复后自动刷新 |
 | 聊天界面 | `↑`/`↓` / `PageUp`/`PageDown` | 滚动浏览历史消息（不中断底部输入） |
 | 聊天界面 | `←`/`→` / `Home`/`End` | 移动输入框光标 |

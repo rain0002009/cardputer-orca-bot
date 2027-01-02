@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"image/png"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -141,5 +142,50 @@ func TestAppBuilderManifestAndAssetsCompliance(t *testing.T) {
 		if !strings.Contains(desktop, required) {
 			t.Errorf(".desktop missing %q", required)
 		}
+	}
+}
+
+func TestCameraQRCodeAndDependencyCleanup(t *testing.T) {
+	root := filepath.Join("..", "..")
+	if _, err := os.Stat(filepath.Join(root, "internal", "camera")); !os.IsNotExist(err) {
+		t.Fatalf("internal/%s still exists or could not be checked: %v", "camera", err)
+	}
+
+	banned := []string{
+		"github.com/makiuchi-d/" + "gozxing",
+		"internal/" + "camera",
+		"View" + "ScanQR",
+		"rpicam" + "-vid",
+		"camera.New" + "DefaultScanner",
+	}
+	err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			if entry.Name() == ".git" {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		ext := strings.ToLower(filepath.Ext(path))
+		base := strings.ToLower(filepath.Base(path))
+		if ext != ".go" && base != "go.mod" && base != "go.sum" && base != "app-builder.json" {
+			return nil
+		}
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		text := string(raw)
+		for _, needle := range banned {
+			if strings.Contains(text, needle) {
+				t.Errorf("%s still contains camera-QR surface %q", filepath.ToSlash(path), needle)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("scan package cleanup: %v", err)
 	}
 }

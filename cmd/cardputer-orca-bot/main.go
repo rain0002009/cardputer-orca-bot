@@ -189,6 +189,8 @@ func main() {
 	defer cancel()
 
 	app := ui.NewApp(svc, cfg, cfgPath, font)
+	defer app.Shutdown()
+	app.SetReceiver(ui.LANReceiverFactory)
 	if prov != nil && cli != nil {
 		app.SetProvisioner(prov, *orcaBinFlag != "", cli.SetBin)
 	}

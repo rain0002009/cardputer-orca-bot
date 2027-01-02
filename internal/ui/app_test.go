@@ -2,8 +2,15 @@ package ui
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"image/png"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +20,7 @@ import (
 
 	"github.com/wuji/cardputer-orca-bot/internal/config"
 	"github.com/wuji/cardputer-orca-bot/internal/input"
+	"github.com/wuji/cardputer-orca-bot/internal/lanpairing"
 	"github.com/wuji/cardputer-orca-bot/internal/orca"
 	"github.com/wuji/cardputer-orca-bot/internal/render"
 )
@@ -197,13 +205,16 @@ func (f *fakeProvisioner) Uninstall(ctx context.Context) error {
 }
 
 type fakeService struct {
-	mu       sync.Mutex
-	envs     []orca.Environment
-	envErr   error
-	botsByEn map[string][]orca.Bot
-	chats    map[string][]orca.Chat
-	botErrEn map[string]error
-	calls    int
+	mu          sync.Mutex
+	envs        []orca.Environment
+	envErr      error
+	botsByEn    map[string][]orca.Bot
+	chats       map[string][]orca.Chat
+	botErrEn    map[string]error
+	calls       int
+	addCalls    int
+	lastAddName string
+	lastAddCode string
 }
 
 func (s *fakeService) callCount() int {
@@ -225,6 +236,9 @@ func (s *fakeService) AddEnvironment(ctx context.Context, name, pairingCode stri
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.calls++
+	s.addCalls++
+	s.lastAddName = name
+	s.lastAddCode = pairingCode
 	env := orca.Environment{ID: name, Name: name, HostPlatform: "linux"}
 	s.envs = append(s.envs, env)
 	return &env, nil
@@ -1807,4 +1821,587 @@ func TestExitingSettingsClearsStaleValidationError(t *testing.T) {
 			t.Fatalf("after toggleSettings(0) to ViewHome: view=%v err=%v text=%q", app.View(), app.statusError, app.statusText)
 		}
 	})
+}
+
+// --- Fake LAN receiver and pairing UI acceptance tests ---
+
+type fakePairReceiver struct {
+	mu         sync.Mutex
+	snapshot   lanpairing.Snapshot
+	events     chan lanpairing.Event
+	ctx        context.Context
+	closeCalls int
+	closeDelay time.Duration
+	closeDone  chan struct{}
+	closeOnce  sync.Once
+}
+
+func newFakePairReceiver() *fakePairReceiver {
+	lifetime := time.Minute
+	return &fakePairReceiver{
+		snapshot: lanpairing.Snapshot{
+			URL:      "http://192.168.1.20:18765/TEST",
+			Token:    "TEST",
+			Source:   lanpairing.SourceLAN,
+			Lifetime: lifetime,
+			Deadline: time.Now().Add(lifetime),
+		},
+		events:    make(chan lanpairing.Event, 16),
+		closeDone: make(chan struct{}),
+	}
+}
+
+func (f *fakePairReceiver) State() lanpairing.Snapshot {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.snapshot
+}
+
+func (f *fakePairReceiver) Events() <-chan lanpairing.Event {
+	return f.events
+}
+
+func (f *fakePairReceiver) Close() error {
+	f.mu.Lock()
+	f.closeCalls++
+	delay := f.closeDelay
+	f.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	f.closeOnce.Do(func() { close(f.closeDone) })
+	return nil
+}
+
+func (f *fakePairReceiver) emit(event lanpairing.Event) {
+	f.events <- event
+}
+
+func (f *fakePairReceiver) isClosed() bool {
+	select {
+	case <-f.closeDone:
+		return true
+	default:
+		return false
+	}
+}
+
+func (f *fakePairReceiver) contextErr() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ctx == nil {
+		return nil
+	}
+	return f.ctx.Err()
+}
+
+type fakePairReceiverFactory struct {
+	mu         sync.Mutex
+	session    *fakePairReceiver
+	startErr   error
+	failStarts int
+	startCalls int
+	lastOpts   lanpairing.Options
+	lastCtx    context.Context
+}
+
+func (f *fakePairReceiverFactory) Start(ctx context.Context, opts lanpairing.Options) (PairReceiver, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.startCalls++
+	f.lastCtx = ctx
+	f.lastOpts = opts
+	if f.failStarts > 0 {
+		f.failStarts--
+		if f.startErr != nil {
+			return nil, f.startErr
+		}
+		return nil, errors.New("receiver unavailable")
+	}
+	f.session.mu.Lock()
+	f.session.ctx = ctx
+	f.session.mu.Unlock()
+	return f.session, nil
+}
+
+func (f *fakePairReceiverFactory) factory() PairReceiverFactory {
+	return PairReceiverFactory(f.Start)
+}
+
+func newFakeReceiverFactory() *fakePairReceiverFactory {
+	return &fakePairReceiverFactory{session: newFakePairReceiver()}
+}
+
+func openFakeReceiver(t *testing.T, ctx context.Context, app *App, factory *fakePairReceiverFactory) {
+	t.Helper()
+	app.HandleEvent(ctx, runeEvent('5'))
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	if app.View() != ViewReceivePair {
+		t.Fatalf("view = %v, want ViewReceivePair", app.View())
+	}
+	if factory.startCalls != 1 {
+		t.Fatalf("receiver start calls = %d, want 1", factory.startCalls)
+	}
+}
+
+func makeTestPairingURL(t *testing.T, endpoint, scope string) string {
+	t.Helper()
+	payload := map[string]any{
+		"v":            2,
+		"endpoint":     endpoint,
+		"deviceToken":  "tok-1234567890abcdef",
+		"publicKeyB64": "ZmFrZS1wdWJsaWMta2V5LWJhc2U2NA==",
+		"scope":        scope,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal offer: %v", err)
+	}
+	return "orca://pair?code=" + base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func parsedTestPairingCode(t *testing.T, endpoint, scope string) (*orca.ParsedPairingCode, string) {
+	t.Helper()
+	raw := makeTestPairingURL(t, endpoint, scope)
+	parsed, err := orca.ParseRuntimePairingCode(raw)
+	if err != nil {
+		t.Fatalf("ParseRuntimePairingCode: %v", err)
+	}
+	return parsed, raw
+}
+
+func TestViewPairDefaultFocusAndFourStopNavigation(t *testing.T) {
+	ctx := context.Background()
+	font := render.NewBuiltinFont()
+
+	t.Run("nil receiver defaults focus to node name and keeps four-stop navigation", func(t *testing.T) {
+		app := NewApp(orca.NewDemoClient(0), config.Default(), "", font)
+		if err := app.LoadInitialSync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		app.HandleEvent(ctx, runeEvent('5'))
+		if app.View() != ViewPair || app.pairFocus != pairFocusName {
+			t.Fatalf("with nil receiver: view=%v pairFocus=%d, want ViewPair/%d", app.View(), app.pairFocus, pairFocusName)
+		}
+
+		for _, want := range []int{pairFocusCode, pairFocusReceive, pairFocusSubmit, pairFocusName} {
+			app.HandleEvent(ctx, keyEvent(input.KeyTab))
+			if app.pairFocus != want {
+				t.Fatalf("after Tab: pairFocus=%d, want %d", app.pairFocus, want)
+			}
+		}
+		app.HandleEvent(ctx, keyEvent(input.KeyUp))
+		if app.pairFocus != pairFocusSubmit {
+			t.Fatalf("after Up from %d: pairFocus=%d, want %d", pairFocusName, app.pairFocus, pairFocusSubmit)
+		}
+	})
+
+	t.Run("configured receiver defaults to receive and preserves post-install auto-open focus", func(t *testing.T) {
+		svc := &fakeService{envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}}
+		const managedBin = "/home/user/.local/share/cardputer-orca-bot/orca/current/bin/orca-ide"
+		prov := &fakeProvisioner{
+			resolveFn: func(context.Context, string, bool) (orca.Resolution, error) {
+				return orca.Resolution{Source: orca.SourceNone, ManagedPath: managedBin, CanAutoInstall: true}, nil
+			},
+			installFn: func(context.Context, orca.InstallOptions, func(orca.InstallProgress)) (orca.Resolution, error) {
+				return orca.Resolution{
+					Source:           orca.SourceManaged,
+					BinPath:          managedBin,
+					Version:          "orca-ide 1.4.329",
+					ManagedPath:      managedBin,
+					ManagedInstalled: true,
+					CanAutoInstall:   true,
+				}, nil
+			},
+		}
+		factory := newFakeReceiverFactory()
+		app := NewApp(svc, config.Default(), "", font)
+		app.SetProvisioner(prov, false, nil)
+		app.SetReceiver(factory.factory())
+
+		app.StartInitialLoad(ctx)
+		waitAsyncKind(t, app, "resolve_missing")
+		app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+		waitAsyncKind(t, app, "install_done")
+		if app.View() != ViewPair || app.pairFocus != pairFocusReceive {
+			t.Fatalf("post-install autoOpenPair: view=%v pairFocus=%d, want ViewPair/%d", app.View(), app.pairFocus, pairFocusReceive)
+		}
+
+		app.HandleEvent(ctx, keyEvent(input.KeyEscape))
+		app.HandleEvent(ctx, runeEvent('5'))
+		if app.View() != ViewPair || app.pairFocus != pairFocusReceive {
+			t.Fatalf("manual openPairView: view=%v pairFocus=%d, want ViewPair/%d", app.View(), app.pairFocus, pairFocusReceive)
+		}
+	})
+}
+
+func TestViewReceivePairOpenRenderValidReceiptAndSubmit(t *testing.T) {
+	ctx := context.Background()
+	font := render.NewBuiltinFont()
+	svc := &fakeService{envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}}
+	factory := newFakeReceiverFactory()
+	app := NewApp(svc, config.Default(), "", font)
+	app.SetReceiver(factory.factory())
+	app.SetReceiveTimeout(2 * time.Second)
+	if err := app.LoadInitialSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	app.HandleEvent(ctx, runeEvent('5'))
+	if app.pairFocus != pairFocusReceive {
+		t.Fatalf("pairFocus = %d, want %d", app.pairFocus, pairFocusReceive)
+	}
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	if app.View() != ViewReceivePair {
+		t.Fatalf("view = %v, want ViewReceivePair", app.View())
+	}
+	if factory.lastOpts.Lifetime != 2*time.Second {
+		t.Fatalf("receiver lifetime = %v, want 2s", factory.lastOpts.Lifetime)
+	}
+
+	canvas := render.NewCanvas()
+	app.Render(canvas)
+	if canvas.Img.Bounds().Dx() != 320 || canvas.Img.Bounds().Dy() != 170 {
+		t.Fatalf("receiver render bounds = %v, want 320x170", canvas.Img.Bounds())
+	}
+	if app.receiveSnapshot.URL != factory.session.State().URL ||
+		app.receiveSnapshot.Token != factory.session.State().Token ||
+		app.receiveSnapshot.Source != lanpairing.SourceLAN {
+		t.Fatalf("receiver snapshot not rendered state: %+v", app.receiveSnapshot)
+	}
+	if got := formatReceiveLifetime(3 * time.Minute); got != "03:00" {
+		t.Fatalf("formatReceiveLifetime(3m) = %q, want 03:00", got)
+	}
+
+	app.HandleEvent(ctx, keyEvent(input.KeyF1))
+	if app.View() != ViewReceivePair {
+		t.Fatalf("F1 hijacked ViewReceivePair: view=%v", app.View())
+	}
+
+	parsed, raw := parsedTestPairingCode(t, "ws://192.168.1.42:8787", "runtime")
+	factory.session.emit(lanpairing.Event{
+		Type:     lanpairing.EventReceived,
+		Snapshot: factory.session.State(),
+		Receipt: &lanpairing.Receipt{
+			PairingCode:  parsed,
+			Name:         parsed.SuggestedName,
+			ExplicitName: false,
+		},
+	})
+	waitAsyncKind(t, app, "receive_event")
+
+	if app.View() != ViewPair || app.pairFocus != pairFocusSubmit {
+		t.Fatalf("after receipt: view=%v focus=%d, want ViewPair/%d", app.View(), app.pairFocus, pairFocusSubmit)
+	}
+	if app.pairCode.Value() != raw || app.pairName.Value() != "192.168.1.42" {
+		t.Fatalf("receipt fields: name=%q code=%q, want 192.168.1.42/%q", app.pairName.Value(), app.pairCode.Value(), raw)
+	}
+	if !factory.session.isClosed() || factory.session.contextErr() == nil {
+		t.Fatal("valid receipt did not cancel and close receiver session")
+	}
+	if svc.addCalls != 0 {
+		t.Fatalf("AddEnvironment calls before Enter = %d, want 0", svc.addCalls)
+	}
+
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	waitAsyncKind(t, app, "pair")
+	svc.mu.Lock()
+	addCalls, gotName, gotCode := svc.addCalls, svc.lastAddName, svc.lastAddCode
+	svc.mu.Unlock()
+	if addCalls != 1 || gotName != "192.168.1.42" || gotCode != raw {
+		t.Fatalf("AddEnvironment calls=%d args=(%q,%q), want 1/(%q,%q)", addCalls, gotName, gotCode, "192.168.1.42", raw)
+	}
+}
+
+func TestViewReceivePairNamePrecedenceAndPreservation(t *testing.T) {
+	ctx := context.Background()
+	font := render.NewBuiltinFont()
+
+	t.Run("explicit name wins over suggested name when form name is empty", func(t *testing.T) {
+		svc := &fakeService{envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}}
+		factory := newFakeReceiverFactory()
+		app := NewApp(svc, config.Default(), "", font)
+		app.SetReceiver(factory.factory())
+		_ = app.LoadInitialSync(ctx)
+		openFakeReceiver(t, ctx, app, factory)
+
+		parsed, raw := parsedTestPairingCode(t, "ws://suggested.example:8787", "runtime")
+		factory.session.emit(lanpairing.Event{
+			Type: lanpairing.EventReceived,
+			Receipt: &lanpairing.Receipt{
+				PairingCode:  parsed,
+				Name:         "explicit-pc",
+				ExplicitName: true,
+			},
+		})
+		waitAsyncKind(t, app, "receive_event")
+		if app.pairName.Value() != "explicit-pc" || app.pairCode.Value() != raw {
+			t.Fatalf("explicit receipt fields: name=%q code=%q", app.pairName.Value(), app.pairCode.Value())
+		}
+		if svc.addCalls != 0 {
+			t.Fatalf("AddEnvironment calls = %d, want 0 before confirmation", svc.addCalls)
+		}
+	})
+
+	t.Run("custom name is preserved across F2 and receipt", func(t *testing.T) {
+		svc := &fakeService{envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}}
+		factory := newFakeReceiverFactory()
+		app := NewApp(svc, config.Default(), "", font)
+		app.SetReceiver(factory.factory())
+		_ = app.LoadInitialSync(ctx)
+
+		app.HandleEvent(ctx, runeEvent('5'))
+		app.HandleEvent(ctx, keyEvent(input.KeyUp))
+		app.HandleEvent(ctx, keyEvent(input.KeyUp))
+		if app.pairFocus != pairFocusName {
+			t.Fatalf("pairFocus = %d, want %d", app.pairFocus, pairFocusName)
+		}
+		app.HandleEvent(ctx, input.Event{Kind: input.EventTextCommit, Text: "office-box"})
+		app.HandleEvent(ctx, keyEvent(input.KeyF2))
+		if app.View() != ViewReceivePair {
+			t.Fatalf("view = %v, want ViewReceivePair after F2", app.View())
+		}
+
+		parsed, raw := parsedTestPairingCode(t, "ws://10.0.0.8:8787", "runtime")
+		factory.session.emit(lanpairing.Event{
+			Type: lanpairing.EventReceived,
+			Receipt: &lanpairing.Receipt{
+				PairingCode:  parsed,
+				Name:         "remote-name",
+				ExplicitName: true,
+			},
+		})
+		waitAsyncKind(t, app, "receive_event")
+		if app.pairName.Value() != "office-box" || app.pairCode.Value() != raw {
+			t.Fatalf("preserved receipt fields: name=%q code=%q", app.pairName.Value(), app.pairCode.Value())
+		}
+	})
+}
+
+func TestViewReceivePairEscTimeoutFatalStaleQuitAndShutdown(t *testing.T) {
+	ctx := context.Background()
+	font := render.NewBuiltinFont()
+
+	t.Run("ESC closes session, clears status, and ignores stale receipt", func(t *testing.T) {
+		svc := &fakeService{envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}}
+		factory := newFakeReceiverFactory()
+		app := NewApp(svc, config.Default(), "", font)
+		app.SetReceiver(factory.factory())
+		_ = app.LoadInitialSync(ctx)
+		openFakeReceiver(t, ctx, app, factory)
+		staleGen := app.currentReceiveGen()
+
+		app.HandleEvent(ctx, keyEvent(input.KeyEscape))
+		if app.View() != ViewPair || app.pairFocus != pairFocusReceive {
+			t.Fatalf("after ESC: view=%v focus=%d, want ViewPair/%d", app.View(), app.pairFocus, pairFocusReceive)
+		}
+		if app.statusError || app.statusText != "" {
+			t.Fatalf("ESC leaked status: err=%v text=%q", app.statusError, app.statusText)
+		}
+		if !factory.session.isClosed() || factory.session.contextErr() == nil {
+			t.Fatal("ESC did not cancel and close receiver")
+		}
+
+		parsed, _ := parsedTestPairingCode(t, "ws://10.0.0.9:8787", "runtime")
+		app.HandleAsyncResult(asyncResult{
+			kind: "receive_event",
+			gen:  staleGen,
+			receiveEvent: &lanpairing.Event{
+				Type:    lanpairing.EventReceived,
+				Receipt: &lanpairing.Receipt{PairingCode: parsed, Name: parsed.SuggestedName},
+			},
+		})
+		if app.pairCode.Value() != "" || app.pairName.Value() != "" {
+			t.Fatalf("stale receipt mutated pair form: name=%q code=%q", app.pairName.Value(), app.pairCode.Value())
+		}
+		if svc.addCalls != 0 {
+			t.Fatalf("stale receipt called AddEnvironment %d times", svc.addCalls)
+		}
+	})
+
+	t.Run("timeout returns to pair view with retry notice", func(t *testing.T) {
+		svc := &fakeService{envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}}
+		factory := newFakeReceiverFactory()
+		app := NewApp(svc, config.Default(), "", font)
+		app.SetReceiver(factory.factory())
+		_ = app.LoadInitialSync(ctx)
+		openFakeReceiver(t, ctx, app, factory)
+
+		factory.session.emit(lanpairing.Event{Type: lanpairing.EventClosed, Reason: lanpairing.CloseReasonTimeout})
+		waitAsyncKind(t, app, "receive_event")
+		if app.View() != ViewPair || app.pairFocus != pairFocusReceive {
+			t.Fatalf("after timeout: view=%v focus=%d", app.View(), app.pairFocus)
+		}
+		if app.statusError || app.statusText != "接收已超时，按 Enter 可重试" {
+			t.Fatalf("timeout status: err=%v text=%q", app.statusError, app.statusText)
+		}
+	})
+
+	t.Run("fatal listener error returns friendly error", func(t *testing.T) {
+		svc := &fakeService{envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}}
+		factory := newFakeReceiverFactory()
+		app := NewApp(svc, config.Default(), "", font)
+		app.SetReceiver(factory.factory())
+		_ = app.LoadInitialSync(ctx)
+		openFakeReceiver(t, ctx, app, factory)
+
+		factory.session.emit(lanpairing.Event{
+			Type:   lanpairing.EventFatal,
+			Err:    errors.New("listener crashed"),
+			Reason: lanpairing.CloseReasonFailed,
+		})
+		waitAsyncKind(t, app, "receive_event")
+		if app.View() != ViewPair || !app.statusError || !strings.Contains(app.statusText, "局域网接收异常") {
+			t.Fatalf("fatal state: view=%v err=%v text=%q", app.View(), app.statusError, app.statusText)
+		}
+		if !factory.session.isClosed() {
+			t.Fatal("fatal event did not close receiver")
+		}
+	})
+
+	t.Run("Ctrl+Q and EventQuit cancel active receiver", func(t *testing.T) {
+		for _, quitKind := range []string{"ctrl-q", "event-quit"} {
+			svc := &fakeService{envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}}
+			factory := newFakeReceiverFactory()
+			app := NewApp(svc, config.Default(), "", font)
+			app.SetReceiver(factory.factory())
+			_ = app.LoadInitialSync(ctx)
+			openFakeReceiver(t, ctx, app, factory)
+
+			if quitKind == "ctrl-q" {
+				app.HandleEvent(ctx, input.Event{
+					Kind: input.EventKey,
+					Key:  input.KeyEvent{Code: input.KeyRune, Rune: 'q', Mods: input.ModCtrl},
+				})
+			} else {
+				app.HandleEvent(ctx, input.Event{Kind: input.EventQuit})
+			}
+			if !app.ShouldQuit() {
+				t.Fatalf("%s: ShouldQuit() = false", quitKind)
+			}
+			if factory.session.contextErr() == nil || !factory.session.isClosed() {
+				t.Fatalf("%s: receiver not canceled/closed", quitKind)
+			}
+		}
+	})
+
+	t.Run("Shutdown waits for delayed receiver Close cleanup", func(t *testing.T) {
+		svc := &fakeService{envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}}
+		factory := newFakeReceiverFactory()
+		factory.session.mu.Lock()
+		factory.session.closeDelay = 60 * time.Millisecond
+		factory.session.mu.Unlock()
+		app := NewApp(svc, config.Default(), "", font)
+		app.SetReceiver(factory.factory())
+		_ = app.LoadInitialSync(ctx)
+		openFakeReceiver(t, ctx, app, factory)
+
+		app.Shutdown()
+		if !factory.session.isClosed() {
+			t.Fatal("Shutdown returned before receiver Close cleanup")
+		}
+		if factory.session.contextErr() == nil {
+			t.Fatal("Shutdown did not cancel receiver context")
+		}
+	})
+}
+
+func TestViewReceivePairInvalidSubmissionAllowsRetry(t *testing.T) {
+	ctx := context.Background()
+	font := render.NewBuiltinFont()
+	svc := &fakeService{envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}}
+
+	blocker, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate receiver test port: %v", err)
+	}
+	port := blocker.Addr().(*net.TCPAddr).Port
+	if err := blocker.Close(); err != nil {
+		t.Fatalf("release receiver test port: %v", err)
+	}
+
+	app := NewApp(svc, config.Default(), "", font)
+	app.SetReceiver(func(ctx context.Context, opts lanpairing.Options) (PairReceiver, error) {
+		opts.Port = port
+		opts.AllowLoopback = true
+		opts.ResolveAddress = func() (netip.Addr, lanpairing.Source, error) {
+			return netip.MustParseAddr("127.0.0.1"), lanpairing.SourceLoopback, nil
+		}
+		return LANReceiverFactory(ctx, opts)
+	})
+	_ = app.LoadInitialSync(ctx)
+	app.HandleEvent(ctx, runeEvent('5'))
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	if app.View() != ViewReceivePair {
+		t.Fatalf("view = %v, want ViewReceivePair", app.View())
+	}
+	ready := waitAsyncKind(t, app, "receive_event")
+	if ready.receiveEvent == nil || ready.receiveEvent.Type != lanpairing.EventReady {
+		t.Fatalf("first receiver event = %+v, want EventReady", ready.receiveEvent)
+	}
+
+	invalidURL := app.receiveSnapshot.URL + "?code=not-orca"
+	response, err := http.Get(invalidURL)
+	if err != nil {
+		t.Fatalf("invalid GET submission: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, response.Body)
+	response.Body.Close()
+	if response.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid GET status = %d, want 400", response.StatusCode)
+	}
+	if app.View() != ViewReceivePair {
+		t.Fatalf("invalid submission changed view to %v", app.View())
+	}
+
+	parsed, raw := parsedTestPairingCode(t, "ws://retry.example:8787", "runtime")
+	response, err = http.PostForm(app.receiveSnapshot.URL, url.Values{
+		"code": []string{raw},
+		"name": []string{"retry-pc"},
+	})
+	if err != nil {
+		t.Fatalf("valid POST retry: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, response.Body)
+	response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("valid POST status = %d, want 200", response.StatusCode)
+	}
+	receipt := waitAsyncKind(t, app, "receive_event")
+	if receipt.receiveEvent == nil || receipt.receiveEvent.Type != lanpairing.EventReceived ||
+		receipt.receiveEvent.Receipt == nil || receipt.receiveEvent.Receipt.PairingCode.Code != parsed.Code {
+		t.Fatalf("retry receipt = %+v", receipt.receiveEvent)
+	}
+	if app.View() != ViewPair || app.pairName.Value() != "retry-pc" || app.pairCode.Value() != raw {
+		t.Fatalf("retry result: view=%v name=%q code=%q", app.View(), app.pairName.Value(), app.pairCode.Value())
+	}
+	if svc.addCalls != 0 {
+		t.Fatalf("AddEnvironment calls = %d, want 0 before confirmation", svc.addCalls)
+	}
+}
+
+func TestViewReceivePairStartErrorAllowsRetry(t *testing.T) {
+	ctx := context.Background()
+	font := render.NewBuiltinFont()
+	svc := &fakeService{envs: []orca.Environment{{ID: "local", Name: "local", HostPlatform: "local", IsLocal: true}}}
+	factory := newFakeReceiverFactory()
+	factory.failStarts = 1
+	factory.startErr = errors.New("no usable LAN IPv4 address")
+	app := NewApp(svc, config.Default(), "", font)
+	app.SetReceiver(factory.factory())
+	_ = app.LoadInitialSync(ctx)
+
+	app.HandleEvent(ctx, runeEvent('5'))
+	app.HandleEvent(ctx, keyEvent(input.KeyEnter))
+	if app.View() != ViewPair || !app.statusError || !strings.Contains(app.statusText, "无法启动局域网接收") {
+		t.Fatalf("start error state: view=%v err=%v text=%q", app.View(), app.statusError, app.statusText)
+	}
+
+	app.HandleEvent(ctx, keyEvent(input.KeyF2))
+	if app.View() != ViewReceivePair {
+		t.Fatalf("retry view = %v, want ViewReceivePair", app.View())
+	}
+	if factory.startCalls != 2 {
+		t.Fatalf("receiver start calls = %d, want 2", factory.startCalls)
+	}
 }
