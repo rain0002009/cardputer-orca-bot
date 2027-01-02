@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image/png"
 	"io"
 	"net"
@@ -215,6 +216,9 @@ type fakeService struct {
 	addCalls    int
 	lastAddName string
 	lastAddCode string
+	removeCalls int
+	lastRemove  string
+	removeErr   error
 }
 
 func (s *fakeService) callCount() int {
@@ -244,6 +248,23 @@ func (s *fakeService) AddEnvironment(ctx context.Context, name, pairingCode stri
 	return &env, nil
 }
 
+func (s *fakeService) RemoveEnvironment(ctx context.Context, selector string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	s.removeCalls++
+	s.lastRemove = selector
+	if s.removeErr != nil {
+		return s.removeErr
+	}
+	for i, env := range s.envs {
+		if selector == env.ID || selector == env.Name {
+			s.envs = append(s.envs[:i], s.envs[i+1:]...)
+			return nil
+		}
+	}
+	return fmt.Errorf("environment %q not found", selector)
+}
 func (s *fakeService) ListBots(ctx context.Context, env string) ([]orca.Bot, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

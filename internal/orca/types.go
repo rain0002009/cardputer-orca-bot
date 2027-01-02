@@ -124,6 +124,7 @@ type WaitResult struct {
 type Service interface {
 	ListEnvironments(ctx context.Context) ([]Environment, error)
 	AddEnvironment(ctx context.Context, name, pairingCode string) (*Environment, error)
+	RemoveEnvironment(ctx context.Context, selector string) error
 	ListBots(ctx context.Context, env string) ([]Bot, error)
 	ListChats(ctx context.Context, env, botName string) ([]Chat, error)
 	ReadMessages(ctx context.Context, env, sessionID string, limit int) (*Transcript, error)

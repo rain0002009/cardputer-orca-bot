@@ -16,6 +16,7 @@ var helpLines = []string{
 	"【首页 / Bot 列表】",
 	"  方向键 或 F/X: 上下选择会话",
 	"  Z/C / Tab / 4: 切换 Orca 节点",
+	"  D / Delete: 删除远程节点（Enter 确认，ESC 取消）",
 	"  5 / P: 配对远程主机 (支持 F2 局域网接收)",
 	"  6 / Ctrl+R / F5: 刷新 Bot 列表",
 	"  Enter: 进入选中会话",
@@ -114,7 +115,10 @@ func (a *App) renderHome(c *render.Canvas) {
 	c.FillRect(0, 19, render.ScreenWidth, 17, ColSubBarBg)
 	c.HLine(0, 35, render.ScreenWidth, ColBorder)
 
-	envLabel := fmt.Sprintf("节点: %s (%d/%d)", a.CurrentEnv(), a.envIdx+1, maxInt(1, len(a.envs)))
+	envLabel := "节点: 未配对 (0/0)"
+	if len(a.envs) > 0 {
+		envLabel = fmt.Sprintf("节点: %s (%d/%d)", a.CurrentEnv(), a.envIdx+1, len(a.envs))
+	}
 	a.font.DrawText(c, image.Rect(6, 20, 210, 35), 6, 21, a.font.Truncate(envLabel, 202), ColTeal)
 
 	// Quick action pills on right side of sub-bar
@@ -208,7 +212,7 @@ func (a *App) renderHome(c *render.Canvas) {
 		c.DrawScrollbar(314, listTop, visibleRows*(rowH+rowGap)-rowGap, len(a.items), visibleRows, a.itemScroll, ColScrollTrack, ColScrollThumb)
 	}
 
-	footer := "4切节点 5配对 6刷新 Enter进入 7设置 F1帮助"
+	footer := "4切节点 D删 5配对 6刷新 Enter进入 7设置"
 	if unpaired {
 		footer = "5/P配对远程主机  6刷新  7设置  F1帮助"
 	}
@@ -216,6 +220,20 @@ func (a *App) renderHome(c *render.Canvas) {
 		footer = a.statusText
 	}
 	a.renderFooter(c, footer)
+
+	if a.deleteConfirm {
+		a.renderDeleteConfirm(c)
+	}
+}
+
+func (a *App) renderDeleteConfirm(c *render.Canvas) {
+	c.FillRoundedRect(22, 44, 276, 82, 3, ColCardBg)
+	c.DrawRect(22, 44, 276, 82, ColFocusBorder)
+	c.FillRect(22, 46, 3, 78, ColError)
+	a.font.DrawText(c, image.Rect(34, 52, 292, 70), 35, 54, "删除远程节点？", ColText)
+	target := a.font.Truncate("目标: "+a.deleteTarget, 248)
+	a.font.DrawText(c, image.Rect(34, 72, 292, 91), 35, 74, target, ColTextMuted)
+	a.font.DrawText(c, image.Rect(34, 96, 292, 116), 35, 98, "Enter 确认删除  /  ESC 取消", ColTeal)
 }
 
 type renderedBlock struct {
@@ -556,6 +574,7 @@ func (a *App) renderSettingsConfigTab(c *render.Canvas) {
 		footer = a.statusText + " · Tab切页 ESC返回"
 	}
 	a.renderFooter(c, footer)
+
 }
 
 func (a *App) renderUninstallConfirmOverlay(c *render.Canvas) {

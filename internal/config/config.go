@@ -276,7 +276,11 @@ func Load(path string) (Config, error) {
 
 // Save writes configuration atomically to path, creating parent directories if needed.
 func Save(path string, cfg Config) error {
+	clearedDefault := strings.TrimSpace(cfg.DefaultEnvironment) == ""
 	cfg.Normalize()
+	if clearedDefault {
+		cfg.DefaultEnvironment = ""
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create config directory %s: %w", dir, err)
