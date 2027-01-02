@@ -69,8 +69,8 @@ type Chat struct {
 }
 
 // IsSuspiciousBlank reports whether a non-Home chat has no user-visible history
-// or turn record. Such chats are candidates for stale-session filtering, but are
-// hidden only after active-agent-session checks.
+// or turn record. Bot chat lists hide these empty sessions directly, without
+// per-session agent list/show verification.
 func (c Chat) IsSuspiciousBlank() bool {
 	return !c.Home &&
 		strings.TrimSpace(c.Title) == "" &&

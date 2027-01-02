@@ -6,8 +6,8 @@ type EventKind int
 const (
 	// EventKey represents a keyboard press event.
 	EventKey EventKind = iota
-	// EventTextCommit represents a committed UTF-8 string from an IME or future
-	// alternative input source (such as a voice ASR provider).
+	// EventTextCommit represents a committed UTF-8 string from an IME or another
+	// external text input source.
 	EventTextCommit
 	// EventQuit signals that the application window or process should exit cleanly.
 	EventQuit
@@ -71,10 +71,8 @@ type Event struct {
 	Text string // Used when Kind == EventTextCommit
 }
 
-// EventSource abstracts any asynchronous input producer (physical keyboard,
-// Windows IME, TTY stdin, or a future VoiceInputSource for PipeWire + ASR).
-// Adding voice input later only requires implementing EventSource and emitting
-// Event{Kind: EventTextCommit, Text: transcript} into the UI event multiplexer.
+// EventSource abstracts any asynchronous text or keyboard input producer,
+// including physical keyboard backends and Windows IME text commits.
 type EventSource interface {
 	Events() <-chan Event
 	Close() error

@@ -33,7 +33,7 @@ cardputer-orca-bot/
 ├── internal/
 │   ├── lanpairing/               # 短时一次性 LAN HTTP 配对码接收器
 │   ├── config/                   # $HOME/.config/cardputer-orca-bot/config.json 读写与校验
-│   ├── input/                    # 统一事件模型、TextInput 编辑器与未来语音输入扩展接口
+│   ├── input/                    # 统一事件模型与 TextInput 编辑器（键盘 / IME）
 │   ├── orca/                     # CommandRunner 抽象、Orca CLI JSON 客户端、DemoClient
 │   ├── platform/                 # Linux fbdev+evdev/TTY 后端 & Windows Win32 预览窗口后端
 │   ├── render/                   # 320x170 RGBA 画布、RGB565 转换、TTF/TTC 字体加载与像素折行
@@ -199,15 +199,8 @@ sudo dpkg -i cardputer-orca-bot_0.1.0-1_arm64.deb
 | 聊天界面 | `Ctrl+R` / `F5` | 手动刷新会话记录 |
 | 聊天界面 | `ESC` | 返回 Bot 会话列表 |
 
-## 后续语音输入扩展接口
+## 语音输入（当前禁用）
 
-本次版本聚焦键盘输入与纯文字展示（`app-builder.json` 中 `microphone: false`），但在 `internal/input/input.go` 中已预留清晰的扩展点：
+当前版本只提供键盘与 IME 文本输入，`app-builder.json` 声明 `microphone: false`。应用不初始化麦克风采集、ASR、模型下载或语音 helper，聊天界面也不会显示语音状态或绑定语音快捷键。
 
-```go
-type EventSource interface {
-    Events() <-chan Event
-    Close() error
-}
-```
-
-后续如需接入 CardputerZero 的 ES8389 麦克风 / PipeWire 与 ASR 服务（例如长按 `TAB` 触发录音转文字），只需实现 `input.EventSource` 并将识别结果以 `input.Event{Kind: input.EventTextCommit, Text: transcript}` 写入主事件循环即可，无需改动 UI 状态机或聊天渲染逻辑。
+语音输入需等 CardputerZero 真机上的音频采集、ASR 延迟、内存占用、错误恢复和离线安装流程全部验证稳定后再恢复；相关历史调研与试验代码不进入默认构建。

@@ -53,7 +53,7 @@ func (t *TextInput) InsertRune(r rune) bool {
 	return true
 }
 
-// InsertText inserts a UTF-8 string (e.g., from IME commit or future voice ASR).
+// InsertText inserts a UTF-8 string (for example, from an IME text commit).
 func (t *TextInput) InsertText(s string) bool {
 	changed := false
 	for _, r := range s {
